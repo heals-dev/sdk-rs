@@ -43,7 +43,7 @@ impl Tls {
 pub fn provider() -> CryptoProvider {
     CryptoProvider {
         cipher_suites: vec![cipher_suite::TLS13_AES_256_GCM_SHA384],
-        kx_groups: vec![kx_group::MLKEM1024, kx_group::SECP384R1],
+        kx_groups: vec![kx_group::MLKEM1024],
         ..aws_lc_rs::default_provider()
     }
 }

@@ -1,3 +1,5 @@
+<img src="assets/rust-logo.svg" alt="Rust" width="64" height="64">
+
 # heals for Rust
 
 The heals probe for Rust services. Register the remedies your service
@@ -49,12 +51,9 @@ Without `healer_keys` the probe reports signals but runs nothing.
 Mutual TLS with the heals profile: TLS 1.3 only, TLS_AES_256_GCM_SHA384
 only, the client certificate naming the patient
 (`spiffe://heals.dev/patient/<name>`) and the CA pinning the healer. Key
-exchange prefers ML-KEM-1024 (CNSA 2.0), then P-384.
-
-rustls has no P-384 + ML-KEM-1024 hybrid, the healer's first choice. Against
-a healer that offers only that hybrid and P-384 (the default today) this SDK
-negotiates P-384. Adding pure `mlkem1024` to the healer's group list would
-give Rust probes a post-quantum key exchange.
+exchange is ML-KEM-1024 only (CNSA 2.0): the healer accepts pure ML-KEM-1024,
+and a server that offers no ML-KEM-1024 group gets no connection. The probe
+never falls back to classical key exchange.
 
 ## Example
 
@@ -93,4 +92,11 @@ Status: first version, protocol 1.2. Not published yet.
 ## Known limits
 
 - Pending batches live in memory: a restart of the service loses them.
-- No post-quantum key exchange against today's healer (see TLS).
+
+## Trademarks
+
+Rust and the Rust logo are trademarks of the Rust Foundation. The logo above
+is the official Rust logo, unmodified, from
+[rust-lang/rust-artwork](https://github.com/rust-lang/rust-artwork), used
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). This SDK is
+not affiliated with or endorsed by the Rust project or the Rust Foundation.

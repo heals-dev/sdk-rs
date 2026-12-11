@@ -56,6 +56,8 @@ async fn tls_healer(
     std::net::SocketAddr,
     tokio::sync::mpsc::UnboundedReceiver<heals::pb::ProbeMessage>,
 ) {
+    // The fake healer offers what the real one does for Rust: ML-KEM-1024.
+    let _ = heals::tls_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (got_tx, got) = tokio::sync::mpsc::unbounded_channel();
@@ -130,7 +132,7 @@ fn bad_files_are_errors() {
 }
 
 #[test]
-fn the_profile_is_tls13_aes256_with_ml_kem_1024_first() {
+fn the_profile_is_tls13_aes256_with_ml_kem_1024_only() {
     let p = heals::tls_provider();
     let suites: Vec<_> = p
         .cipher_suites
@@ -143,5 +145,61 @@ fn the_profile_is_tls13_aes256_with_ml_kem_1024_first() {
         .iter()
         .map(|g| format!("{:?}", g.name()))
         .collect();
-    assert_eq!(groups, ["MLKEM1024", "secp384r1"]);
+    assert_eq!(groups, ["MLKEM1024"]);
+}
+
+/// A server that offers only classical P-384 (CNSA 1.0) gets no connection:
+/// the SDK never falls back to a key exchange without ML-KEM-1024.
+#[tokio::test]
+async fn a_server_without_ml_kem_1024_is_refused() {
+    use rustls::crypto::aws_lc_rs::{self, kx_group};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use std::sync::Arc;
+
+    let p = pki();
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::SECP384R1],
+        ..aws_lc_rs::default_provider()
+    };
+    let certs = vec![CertificateDer::from_pem_slice(p.server.0.as_bytes()).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(p.server.1.as_bytes()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (res_tx, mut res) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let _ = res_tx.send(
+                acceptor
+                    .accept(tcp)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            );
+        }
+    });
+
+    let (cert, key, ca) = files(&p);
+    let mut cfg = Config::new("inventory", addr.to_string());
+    cfg.tls = Some(client_tls(cert, key, ca).unwrap().server_name("localhost"));
+    cfg.min_backoff = Duration::from_millis(20);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    let first = tokio::time::timeout(Duration::from_secs(5), res.recv())
+        .await
+        .expect("the probe never tried to connect")
+        .unwrap();
+    let err = first.expect_err("a P-384-only handshake must fail");
+    assert!(
+        err.contains("NoKxGroupsInCommon"),
+        "unexpected error: {err}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_ne!(probe.status().state, "ready");
 }
