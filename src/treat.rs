@@ -114,13 +114,23 @@ impl Executor {
     /// Admits and runs one step for `patient` that arrived on the link session
     /// `session` (`Welcome.session_id`; a step issued for any other session
     /// is a replay); always returns a result.
+    ///
+    /// `live` says whether that session still is: a step still queued
+    /// (waiting for another step to finish) when its session ends is refused
+    /// as a replay, without running, since its result and undo_ref could no
+    /// longer reach the healer.
     pub(crate) async fn handle(
         &self,
         patient: &str,
         session: &str,
         env: &SignedEnvelope,
+        live: impl Fn() -> bool,
     ) -> TreatmentResult {
         let mut guard = self.state.lock().await;
+        if !live() {
+            tracing::warn!(reason = Reason::Replay.as_str(), patient = %self.patient, "heals: treatment refused: its session ended");
+            return rejected(env, None, Reason::Replay);
+        }
         let now = SystemTime::now();
         prune(&mut guard, now);
 
@@ -187,6 +197,11 @@ impl Executor {
         if self.kill.load(Ordering::SeqCst) {
             tracing::warn!(reason = Reason::KillSwitch.as_str(), patient = %self.patient, "heals: treatment refused");
             return rejected(env, Some(step), Reason::KillSwitch);
+        }
+        // So may the session have ended.
+        if !live() {
+            tracing::warn!(reason = Reason::Replay.as_str(), patient = %self.patient, "heals: treatment refused: its session ended");
+            return rejected(env, Some(step), Reason::Replay);
         }
         let result = self
             .run(&mut guard, &step, params.unwrap_or_default())

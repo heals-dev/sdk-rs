@@ -412,6 +412,29 @@ async fn steps_that_outlive_the_session_free_their_slots() {
     h.stop().await;
 }
 
+/// A step still queued (waiting for the one running) when its session ends
+/// is refused, never run: its result and undo_ref could no longer reach the
+/// healer.
+#[tokio::test]
+async fn a_queued_step_whose_session_ended_does_not_run() {
+    let (h, _probe, key, count) = treated_probe(|c| {
+        c.remedy_timeout = Duration::from_millis(300);
+        c.max_treatments_per_minute = 100;
+    })
+    .await;
+    send_steps(&h, &key, "hang", 1).await;
+    send_steps(&h, &key, "flush_cache", 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop().await;
+    // Past the hung step's deadline, the queued ones would have run.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "a queued step ran after its session ended"
+    );
+}
+
 /// stop() then start() empties the nonce store; a step issued before the
 /// new start is refused (expired), so a captured step can't run twice.
 #[tokio::test]

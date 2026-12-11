@@ -395,9 +395,10 @@ impl Link {
                             };
                             let (exec, patient, session, rtx) = (self.exec.clone(), self.cfg.patient.clone(), session.clone(), results_tx.clone());
                             // When the session ends its receiver is dropped, so
-                            // this send fails at once instead of waiting.
+                            // this send fails at once instead of waiting, and a
+                            // step still queued then is refused, not run.
                             tokio::spawn(async move {
-                                let res = exec.handle(&patient, &session, &env).await;
+                                let res = exec.handle(&patient, &session, &env, || !rtx.is_closed()).await;
                                 let _ = rtx.send(res).await;
                                 drop(permit);
                             });
