@@ -52,10 +52,14 @@ message Hello {
   repeated RemedyDescriptor remedies = 5;
   repeated string vitals = 6;
   repeated string queries = 7;  // read-only queries this probe answers
+  // 16 fresh random bytes for each connection. The healer's Welcome.session_id
+  // must start with their lowercase hex and a ".", so a session id (and every
+  // step signed for it) belongs to this one connection, whoever answers.
+  bytes probe_nonce = 8;
 }
 
 message Welcome {
-  string session_id = 1;
+  string session_id = 1;        // hex(Hello.probe_nonce) + "." + hex(16 random bytes)
   google.protobuf.Timestamp server_time = 2;
   uint32 max_batch_size = 3;
   uint32 heartbeat_seconds = 4;

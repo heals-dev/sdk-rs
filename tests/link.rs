@@ -441,7 +441,7 @@ async fn a_step_for_another_session_is_a_replay() {
     let (mut h, _probe, key, count) = treated_probe(|_| {}).await;
     for session in ["s-0", ""] {
         let mut s = Step::apply("flush_cache");
-        s.session = session.into();
+        s.session = Some(session.into());
         let r = treat(&mut h, s.sign(&key.sk)).await;
         assert_eq!(
             r.reject_reason,
@@ -492,5 +492,99 @@ async fn steps_valid_too_long_or_from_the_future_are_expired() {
         assert_eq!(r.reject_reason, RejectReason::Expired as i32);
     }
     assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}
+
+/// The next Hello from the probe, within `secs`.
+async fn hello_within(h: &mut common::Running, secs: u64) -> pb::Hello {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        match tokio::time::timeout_at(deadline, h.got.recv()).await {
+            Ok(Some(pb::ProbeMessage {
+                body: Some(probe_message::Body::Hello(hello)),
+            })) => return hello,
+            Ok(Some(_)) => {}
+            _ => panic!("no Hello within {secs} s"),
+        }
+    }
+}
+
+/// A Welcome whose session id isn't for this connection is dropped, and the
+/// link reconnects with a fresh nonce.
+#[tokio::test]
+async fn a_welcome_for_another_connection_is_dropped() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Foreign;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    let first = hello_within(&mut h, 8).await;
+    let second = hello_within(&mut h, 8).await;
+    assert_eq!(first.probe_nonce.len(), 16);
+    assert_ne!(first.probe_nonce, second.probe_nonce);
+    assert_ne!(probe.status().state, "ready");
+    h.stop().await;
+}
+
+/// A healer that never answers Hello holds the link no longer than the
+/// Welcome deadline.
+#[tokio::test]
+async fn no_welcome_in_time_reconnects() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Mute;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    hello_within(&mut h, heals::WELCOME_TIMEOUT.as_secs() + 5).await;
+    h.stop().await;
+}
+
+/// A message over the receive limit ends the session.
+#[tokio::test]
+async fn a_message_over_the_receive_limit_ends_the_session() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Huge;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    hello_within(&mut h, 8).await;
+    h.stop().await;
+}
+
+/// The kill switch is read again right before the remedy runs: validation
+/// may turn it on.
+#[tokio::test]
+async fn the_kill_switch_is_read_again_before_the_remedy_runs() {
+    let mut h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    let probe = Arc::new(Probe::new(cfg).unwrap());
+    let weak = Arc::downgrade(&probe);
+    let ran = Arc::new(AtomicI64::new(0));
+    let r = ran.clone();
+    probe
+        .remedy(
+            Remedy::new("flip", "Turns the kill switch on while it is validated.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .validate(move |_| {
+                    if let Some(p) = weak.upgrade() {
+                        p.set_kill_switch(true);
+                    }
+                    Ok(())
+                })
+                .apply(move |_| {
+                    let r = r.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        Ok(undo(()))
+                    }
+                }),
+        )
+        .unwrap();
+    probe.start();
+    ready(&probe).await;
+    let res = treat(&mut h, Step::apply("flip").sign(&key.sk)).await;
+    assert_eq!(res.reject_reason, RejectReason::KillSwitch as i32);
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
     h.stop().await;
 }

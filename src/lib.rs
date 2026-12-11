@@ -24,7 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use error::Error;
-pub use link::{MAX_TREATMENTS, PROTOCOL_VERSION, Status};
+pub use link::{
+    CONNECT_TIMEOUT, MAX_BATCH_BYTES, MAX_RECV_BYTES, MAX_SIGNAL_BYTES, MAX_TREATMENTS,
+    PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
+};
 pub use remedy::{BlastRadius, BoxError, Domain, Params, Remedy, Reversibility, Undo, undo};
 pub use signal::{Severity, Signal};
 pub use tls::{HEALER_ID, Tls, client_tls, client_tls_for, provider as tls_provider};

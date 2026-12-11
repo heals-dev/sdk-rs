@@ -7,12 +7,23 @@
 //! an ack with `retry` sends the batch again at the next heartbeat. Pending
 //! batches are bounded: past the limit the oldest is given up and reported
 //! as dropped. They live in memory.
+//!
+//! Each connection's Hello carries 16 fresh random bytes (`probe_nonce`); a
+//! Welcome whose session id doesn't start with their hex and a "." is not for
+//! this connection, and the link drops it and reconnects. So a session id, and
+//! every step signed for it, belongs to one connection, whoever answers as the
+//! healer. Connecting (TCP and TLS) and the Welcome each have a deadline, a
+//! message from the healer may be at most [`MAX_RECV_BYTES`], and a batch
+//! carries at most [`MAX_BATCH_BYTES`] (a signal over [`MAX_SIGNAL_BYTES`] is
+//! dropped and counted).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use prost::Message;
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -31,22 +42,68 @@ pub const PROTOCOL_VERSION: &str = "1.3";
 /// the service start unbounded work.
 pub const MAX_TREATMENTS: usize = 4;
 
-/// Refuses a plaintext link (no TLS) to a healer that is not on loopback:
-/// 127.0.0.0/8, `::1` or `localhost`.
+/// How long connecting (TCP and TLS) may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the healer has to answer Hello.
+pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest message the healer may send.
+pub const MAX_RECV_BYTES: usize = 4 << 20;
+/// A signal larger than this once encoded is dropped and counted.
+pub const MAX_SIGNAL_BYTES: usize = 64 << 10;
+/// The most a batch carries, encoded.
+pub const MAX_BATCH_BYTES: usize = 1 << 20;
+
+/// Refuses a plaintext link (no TLS) to a healer that is not on loopback: a
+/// 127.0.0.0/8 or `::1` address, or a name whose every address is one of
+/// those (resolved with the system resolver).
 pub(crate) fn check_plaintext(addr: &str) -> Result<(), String> {
-    let host = host_of(addr);
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if loopback {
-        Ok(())
-    } else {
+    plaintext_target(addr, system_resolve).map(|_| ())
+}
+
+/// The address to dial for a plaintext healer: a loopback IP as given, or the
+/// loopback address a name resolves to (every address it resolves to must be
+/// loopback). An error for anything else.
+pub(crate) fn plaintext_target(
+    addr: &str,
+    resolve: impl Fn(&str) -> Vec<IpAddr>,
+) -> Result<String, String> {
+    let refuse = |why: String| {
         Err(format!(
-            "plaintext is allowed only to a loopback healer, not {addr:?}: use TLS"
+            "plaintext is allowed only to a loopback healer, not {addr:?} ({why}): use TLS"
         ))
+    };
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return refuse("no port".into());
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if ip.is_loopback() {
+            Ok(addr.to_string())
+        } else {
+            refuse("not loopback".into())
+        };
     }
+    let ips = resolve(host);
+    match ips.first() {
+        None => refuse("doesn't resolve".into()),
+        Some(_) if !ips.iter().all(IpAddr::is_loopback) => refuse(format!("resolves to {ips:?}")),
+        Some(IpAddr::V6(ip)) => Ok(format!("[{ip}]:{port}")),
+        Some(ip) => Ok(format!("{ip}:{port}")),
+    }
+}
+
+fn system_resolve(host: &str) -> Vec<IpAddr> {
+    use std::net::ToSocketAddrs;
+    (host, 0)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a Welcome's session id belongs to the connection whose Hello
+/// carried `nonce`: it starts with the nonce's hex and a ".".
+pub(crate) fn own_session(session: &str, nonce: &[u8]) -> bool {
+    nonce.len() == 16 && session.starts_with(&format!("{}.", hex::encode(nonce)))
 }
 
 pub(crate) struct LinkConfig {
@@ -181,9 +238,16 @@ impl Link {
 
     async fn channel(&self) -> Result<Channel, String> {
         let Some(tls) = &self.cfg.tls else {
-            check_plaintext(&self.cfg.addr)?;
-            let ep = Endpoint::from_shared(format!("http://{}", self.cfg.addr))
-                .map_err(|e| e.to_string())?;
+            // A name is resolved here, once, and the link dials the loopback
+            // address it gave, never the name again.
+            let addr = self.cfg.addr.clone();
+            let target =
+                tokio::task::spawn_blocking(move || plaintext_target(&addr, system_resolve))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            let ep = Endpoint::from_shared(format!("http://{target}"))
+                .map_err(|e| e.to_string())?
+                .connect_timeout(CONNECT_TIMEOUT);
             return ep.connect().await.map_err(|e| e.to_string());
         };
         // The connector below does TLS with the heals profile. tonic is given
@@ -207,10 +271,20 @@ impl Link {
             async move {
                 let name = ServerName::try_from(host)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-                let tcp = TcpStream::connect(&addr).await?;
-                let stream = tokio_rustls::TlsConnector::from(config)
-                    .connect(name, tcp)
-                    .await?;
+                let connect = async {
+                    let tcp = TcpStream::connect(&addr).await?;
+                    tokio_rustls::TlsConnector::from(config)
+                        .connect(name, tcp)
+                        .await
+                };
+                let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "connect and TLS took too long",
+                        )
+                    })??;
                 Ok::<_, std::io::Error>(TokioIo::new(stream))
             }
         });
@@ -226,7 +300,9 @@ impl Link {
             Err(e) => return Down::Lost(e),
         };
         let (tx, rx) = mpsc::channel::<pb::ProbeMessage>(64);
+        let nonce: [u8; 16] = rand::random();
         let hello = pb::Hello {
+            probe_nonce: nonce.to_vec(),
             patient: self.cfg.patient.clone(),
             probe_kind: self.cfg.probe_kind.clone(),
             probe_version: self.cfg.probe_version.clone(),
@@ -241,14 +317,22 @@ impl Link {
         {
             return Down::Lost("stream closed".into());
         }
-        let mut inbound = match ProbeLinkClient::new(channel)
-            .connect(ReceiverStream::new(rx))
-            .await
-        {
-            Ok(r) => r.into_inner(),
-            Err(e) => return Down::Lost(e.to_string()),
+        let opened = tokio::time::timeout(WELCOME_TIMEOUT, async {
+            let mut inbound = ProbeLinkClient::new(channel)
+                .max_decoding_message_size(MAX_RECV_BYTES)
+                .connect(ReceiverStream::new(rx))
+                .await?
+                .into_inner();
+            let first = inbound.message().await;
+            Ok::<_, tonic::Status>((inbound, first))
+        })
+        .await;
+        let (mut inbound, first) = match opened {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Down::Lost(e.to_string()),
+            Err(_) => return Down::Lost(format!("no Welcome within {WELCOME_TIMEOUT:?}")),
         };
-        let welcome = match inbound.message().await {
+        let welcome = match first {
             Ok(Some(pb::HealerMessage {
                 body: Some(healer_message::Body::Welcome(w)),
             })) => w,
@@ -261,6 +345,10 @@ impl Link {
             Ok(other) => return Down::Lost(format!("expected Welcome, got {other:?}")),
             Err(e) => return Down::Lost(e.to_string()),
         };
+        if !own_session(&welcome.session_id, &nonce) {
+            tracing::warn!(patient = %self.cfg.patient, session = %welcome.session_id, "heals: Welcome isn't for this connection; reconnecting");
+            return Down::Lost("welcome for another connection".into());
+        }
         self.set_status("ready", &welcome.session_id);
         // Treatments are admitted only for this session (protocol 1.3).
         let session = welcome.session_id.clone();
@@ -339,8 +427,7 @@ impl Link {
         loop {
             let (signals, dropped) = {
                 let mut st = self.lock();
-                let n = max_batch.min(st.buf.len());
-                let signals: Vec<_> = st.buf.drain(..n).collect();
+                let signals = take(&mut st, max_batch);
                 (signals, std::mem::take(&mut st.dropped))
             };
             if signals.is_empty() && dropped == 0 {
@@ -454,6 +541,29 @@ async fn send_all(tx: &Tx, batches: Vec<pb::SignalBatch>) -> Result<(), String> 
     Ok(())
 }
 
+/// The next batch: at most `max_batch` signals and [`MAX_BATCH_BYTES`]
+/// encoded. A signal over [`MAX_SIGNAL_BYTES`] is dropped and counted.
+fn take(st: &mut State, max_batch: usize) -> Vec<pb::Signal> {
+    let mut batch = Vec::new();
+    let mut size = 0;
+    while batch.len() < max_batch {
+        let Some(n) = st.buf.front().map(Message::encoded_len) else {
+            break;
+        };
+        if n > MAX_SIGNAL_BYTES {
+            st.buf.pop_front();
+            st.dropped += 1;
+            continue;
+        }
+        if !batch.is_empty() && size + n > MAX_BATCH_BYTES {
+            break;
+        }
+        batch.extend(st.buf.pop_front());
+        size += n;
+    }
+    batch
+}
+
 /// A healer that announces a compatible version in Welcome acknowledges
 /// batches (1.2+; 1.1 healers leave it empty).
 fn acknowledges(version: &str) -> bool {
@@ -472,6 +582,83 @@ fn host_of(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_id_belongs_to_the_connection_whose_nonce_it_starts_with() {
+        let nonce: Vec<u8> = (0..16).collect();
+        let prefix = hex::encode(&nonce);
+        assert!(own_session(&format!("{prefix}.abc"), &nonce));
+        assert!(!own_session(&format!("{prefix}abc"), &nonce));
+        assert!(!own_session(&format!("{}.abc", "00".repeat(16)), &nonce));
+        assert!(!own_session("s-1", &nonce));
+        assert!(!own_session(&format!("{prefix}.abc"), &nonce[..8]));
+    }
+
+    #[test]
+    fn plaintext_only_to_loopback_after_resolving() {
+        let to = |ips: &'static [&'static str]| {
+            move |_: &str| {
+                ips.iter()
+                    .map(|ip| ip.parse().unwrap())
+                    .collect::<Vec<IpAddr>>()
+            }
+        };
+        assert_eq!(
+            plaintext_target("127.0.0.2:1", to(&["10.0.0.1"])).unwrap(),
+            "127.0.0.2:1"
+        );
+        assert_eq!(
+            plaintext_target("[::1]:7443", to(&[])).unwrap(),
+            "[::1]:7443"
+        );
+        assert_eq!(
+            plaintext_target("healer.test:7443", to(&["127.0.0.1"])).unwrap(),
+            "127.0.0.1:7443"
+        );
+        assert_eq!(
+            plaintext_target("healer.test:7443", to(&["::1"])).unwrap(),
+            "[::1]:7443"
+        );
+        for (addr, ips) in [
+            ("10.0.0.1:1", &[][..]),
+            ("localhost:7443", &["10.0.0.1"][..]),
+            ("healer.test:1", &["127.0.0.1", "10.0.0.1"][..]),
+            ("healer.test:1", &[][..]),
+            ("noport", &[][..]),
+        ] {
+            assert!(plaintext_target(addr, to(ips)).is_err(), "{addr} {ips:?}");
+        }
+    }
+
+    #[test]
+    fn batches_are_bounded_in_bytes() {
+        let big = |n: usize| pb::Signal {
+            id: "x".into(),
+            source: "a".repeat(n),
+            ..Default::default()
+        };
+        let mut st = State {
+            buf: VecDeque::new(),
+            dropped: 0,
+            status: "ready",
+            session: String::new(),
+            sent: 0,
+            acks: false,
+            next_batch: 1,
+            pending: BTreeMap::new(),
+            resend: BTreeSet::new(),
+        };
+        st.buf.push_back(big(MAX_SIGNAL_BYTES + 1));
+        for _ in 0..20 {
+            st.buf.push_back(big(60 << 10));
+        }
+        let first = take(&mut st, 500);
+        assert_eq!(st.dropped, 1);
+        let size: usize = first.iter().map(Message::encoded_len).sum();
+        assert!(size <= MAX_BATCH_BYTES && !first.is_empty() && first.len() < 20);
+        let rest = take(&mut st, 500);
+        assert_eq!(first.len() + rest.len(), 20);
+    }
 
     #[test]
     fn helpers() {

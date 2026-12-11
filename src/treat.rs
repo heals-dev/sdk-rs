@@ -120,6 +120,12 @@ impl Executor {
             .nonces
             .insert(hex::encode(&step.nonce), admission::nonce_expiry(&step));
         guard.recent.push(now);
+        // Validation may have taken a while: the switch is read again right
+        // before the remedy (or rollback) runs.
+        if self.kill.load(Ordering::SeqCst) {
+            tracing::warn!(reason = Reason::KillSwitch.as_str(), patient = %self.patient, "heals: treatment refused");
+            return rejected(env, Some(step), Reason::KillSwitch);
+        }
         let result = self
             .run(&mut guard, &step, params.unwrap_or_default())
             .await;

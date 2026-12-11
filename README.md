@@ -31,10 +31,19 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
 ```
 
 - **Dials out.** The service opens no port. Without TLS the probe connects
-  only to a healer on loopback (127.0.0.0/8, `::1`, `localhost`);
-  `Probe::new` refuses any other address.
+  only to a healer on loopback: a 127.0.0.0/8 or `::1` address, or a name
+  whose every address is loopback (the probe then dials that address);
+  `Probe::new` refuses any other address. Connecting (TCP and TLS) and the
+  healer's Welcome each have a 10 s deadline, and a message from the healer
+  may be at most 4 MiB (`MAX_RECV_BYTES`).
+- **The session is this connection's.** Each Hello carries 16 fresh random
+  bytes; the probe drops a Welcome whose session id doesn't start with their
+  hex, so a step signed for one connection never runs on another, whoever
+  answers as the healer.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect (protocol 1.2 and later).
+  A batch carries at most 1 MiB; a signal over 64 KiB encoded is dropped and
+  counted.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew; a step issued more than 30 s in the
@@ -43,7 +52,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   step names the session it was issued for; a restart, stop/start or
   reconnect starts a new one, so a captured step can't run again), a
   registered remedy, the kill switch off
-  (`probe.set_kill_switch`), within the rate limit (6 a minute), and the
+  (`probe.set_kill_switch`, which never waits for a running step; it is read
+  again right before the remedy runs), within the rate limit (6 a minute), and the
   remedy's own `validate`. A remedy runs in its own task with a deadline
   (10 s): a panic or an overrun is reported as a failure, never a crash of
   your service. Undo data stays here, behind a single-use reference.

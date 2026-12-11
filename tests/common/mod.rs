@@ -1,6 +1,7 @@
 //! A fake heals healer over real gRPC, for the link tests.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,27 @@ pub enum Acks {
 
 type OutTx = mpsc::Sender<Result<pb::HealerMessage, Status>>;
 
+/// How the fake healer answers Hello.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeMode {
+    /// A Welcome for the probe's own connection.
+    Normal,
+    /// A Welcome whose session id is for another connection.
+    Foreign,
+    /// No answer at all.
+    Mute,
+    /// A proper Welcome, then one message over the probe's receive limit.
+    Huge,
+}
+
+thread_local! {
+    /// The session id of the fake healer's last Welcome: the hex of the
+    /// probe's nonce, ".", and the healer's `session` suffix. Each test runs
+    /// on one thread (tokio's current-thread test runtime), the fake healer
+    /// included, so a step that names no session is signed for this one.
+    pub static CURRENT_SESSION: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
 #[derive(Clone)]
 pub struct FakeHealer {
     pub got: mpsc::UnboundedSender<pb::ProbeMessage>,
@@ -32,8 +54,11 @@ pub struct FakeHealer {
     retried: Arc<Mutex<bool>>,
     /// The current session's sender, for pushing treatments.
     pub out: Arc<Mutex<Option<OutTx>>>,
-    /// The session id the next Welcome names (protocol 1.3 binds steps to it).
+    /// The suffix of the next Welcome's session id, after the hex of the
+    /// probe's nonce and a "." (protocol 1.3 binds steps to the session).
     pub session: Arc<Mutex<String>>,
+    /// How the next Hello is answered.
+    pub welcome: Arc<Mutex<WelcomeMode>>,
 }
 
 type Out = Pin<Box<dyn Stream<Item = Result<pb::HealerMessage, Status>> + Send>>;
@@ -58,9 +83,22 @@ impl probe_link_server::ProbeLink for FakeHealer {
                 let Some(tx) = weak.upgrade() else { break };
                 let _ = me.got.send(m.clone());
                 match m.body {
-                    Some(probe_message::Body::Hello(_)) => {
+                    Some(probe_message::Body::Hello(hello)) => {
+                        let mode = *me.welcome.lock().unwrap();
+                        if mode == WelcomeMode::Mute {
+                            continue;
+                        }
+                        let mut sid = format!(
+                            "{}.{}",
+                            hex::encode(&hello.probe_nonce),
+                            me.session.lock().unwrap()
+                        );
+                        if mode == WelcomeMode::Foreign {
+                            sid = format!("{}.stolen", "00".repeat(16));
+                        }
+                        CURRENT_SESSION.with(|c| *c.borrow_mut() = sid.clone());
                         let w = pb::Welcome {
-                            session_id: me.session.lock().unwrap().clone(),
+                            session_id: sid,
                             max_batch_size: 10,
                             heartbeat_seconds: 1,
                             protocol_version: "1.3".into(),
@@ -71,6 +109,18 @@ impl probe_link_server::ProbeLink for FakeHealer {
                                 body: Some(healer_message::Body::Welcome(w)),
                             }))
                             .await;
+                        if mode == WelcomeMode::Huge {
+                            let q = pb::Query {
+                                query_id: "q".into(),
+                                name: "x".repeat(heals::MAX_RECV_BYTES + 1),
+                                ..Default::default()
+                            };
+                            let _ = tx
+                                .send(Ok(pb::HealerMessage {
+                                    body: Some(healer_message::Body::Query(q)),
+                                }))
+                                .await;
+                        }
                     }
                     Some(probe_message::Body::Signals(b)) if me.acks != Acks::None => {
                         let retry = me.acks == Acks::RetryOnce && {
@@ -108,6 +158,7 @@ impl FakeHealer {
             retried: Arc::new(Mutex::new(false)),
             out: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new("s-1".into())),
+            welcome: Arc::new(Mutex::new(WelcomeMode::Normal)),
         }
     }
 }
@@ -161,6 +212,7 @@ pub async fn start(addr: Option<SocketAddr>, acks: Acks) -> Running {
         retried: Arc::new(Mutex::new(false)),
         out: Arc::new(Mutex::new(None)),
         session: Arc::new(Mutex::new("s-1".into())),
+        welcome: Arc::new(Mutex::new(WelcomeMode::Normal)),
     };
     let (stop_tx, stop_rx) = oneshot::channel();
     let svc = probe_link_server::ProbeLinkServer::new(healer.clone());
@@ -222,8 +274,9 @@ pub struct Step {
     /// Seconds after now the step is issued (negative: in the past).
     pub issued_in: i64,
     pub nonce: [u8; 16],
-    /// The session the step is issued for; the fake healer's is "s-1".
-    pub session: String,
+    /// The session the step is issued for; `None` is the fake healer's
+    /// current one (`CURRENT_SESSION`).
+    pub session: Option<String>,
 }
 
 impl Step {
@@ -237,7 +290,7 @@ impl Step {
             expires_in: 60,
             issued_in: 0,
             nonce: rand::random(),
-            session: "s-1".into(),
+            session: None,
         }
     }
 
@@ -281,7 +334,10 @@ impl Step {
             ),
             expires_at: Some(expires.into()),
             nonce: self.nonce.to_vec(),
-            session_id: self.session.clone(),
+            session_id: self
+                .session
+                .clone()
+                .unwrap_or_else(|| CURRENT_SESSION.with(|c| c.borrow().clone())),
         };
         let payload = step.encode_to_vec();
         let sig: ml_dsa::Signature<MlDsa87> = sk.sign(&payload);
