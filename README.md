@@ -57,6 +57,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   remedy's own `validate`. A remedy runs in its own task with a deadline
   (10 s): a panic or an overrun is reported as a failure, never a crash of
   your service. Undo data stays here, behind a single-use reference.
+  At most 1000 undo values are kept (`MAX_UNDO`), each for at most 24 hours
+  (`UNDO_TTL`); past either bound the oldest is forgotten, and a rollback of a
+  forgotten reference is refused (`invalid_params`).
   Steps run one at a time; at most 4 (`MAX_TREATMENTS`) are in flight, and a
   step past that is refused (`rate_limited`) without running.
 - **Params arrive as JSON:** a `serde_json` object; numbers are `f64`.

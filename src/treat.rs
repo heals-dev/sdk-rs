@@ -1,4 +1,8 @@
 //! Admits and runs signed treatment steps from the healer, one at a time.
+//!
+//! Undo values are bounded: at most [`MAX_UNDO`] are kept, each for at most
+//! [`UNDO_TTL`]. Past either bound the oldest is forgotten, and a rollback of
+//! a forgotten ref is refused (`invalid_params`, as for any unknown undo_ref).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +15,12 @@ use tokio::sync::Mutex;
 use crate::admission::{self, Context, Key, Reason};
 use crate::pb::{self, Action, Outcome, SignedEnvelope, TreatmentResult, TreatmentStep};
 use crate::remedy::{Params, Remedy, Undo};
+
+/// The most undo values kept; the oldest is forgotten first.
+pub const MAX_UNDO: usize = 1000;
+/// How long an undo value is kept. The healer rolls back within its settle
+/// window, minutes after the apply.
+pub const UNDO_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) struct Executor {
     keys: HashMap<String, Key>,
@@ -30,7 +40,45 @@ pub(crate) struct Executor {
 struct State {
     nonces: HashMap<String, SystemTime>,
     recent: Vec<SystemTime>,
-    undo: HashMap<String, (String, Undo)>,
+    /// Bounded by count ([`MAX_UNDO`]) and age ([`UNDO_TTL`]).
+    undo: HashMap<String, Kept>,
+    /// Order of insertion into `undo`: the lowest is the oldest.
+    seq: u64,
+}
+
+struct Kept {
+    remedy: String,
+    undo: Undo,
+    at: SystemTime,
+    seq: u64,
+}
+
+impl State {
+    /// Keeps an undo value, forgetting the oldest while at [`MAX_UNDO`].
+    fn keep(&mut self, r: String, remedy: String, undo: Undo, at: SystemTime) {
+        while self.undo.len() >= MAX_UNDO {
+            let Some(oldest) = self
+                .undo
+                .iter()
+                .min_by_key(|(_, k)| k.seq)
+                .map(|(r, _)| r.clone())
+            else {
+                break;
+            };
+            self.undo.remove(&oldest);
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        self.undo.insert(
+            r,
+            Kept {
+                remedy,
+                undo,
+                at,
+                seq,
+            },
+        );
+    }
 }
 
 impl Executor {
@@ -86,7 +134,7 @@ impl Executor {
                         result
                     }
                     Ok(Action::Rollback) => match st.undo.get(&s.undo_ref) {
-                        Some((name, _)) if *name == s.remedy => Ok(()),
+                        Some(k) if k.remedy == s.remedy => Ok(()),
                         _ => Err("unknown undo_ref".into()),
                     },
                     _ => Err("unknown action".into()),
@@ -144,7 +192,7 @@ impl Executor {
         };
         if Action::try_from(s.action) == Ok(Action::Rollback) {
             res.undo_ref = s.undo_ref.clone();
-            let undo = st.undo[&s.undo_ref].1.clone();
+            let undo = st.undo[&s.undo_ref].undo.clone();
             let outcome = match &remedy.rollback {
                 Some(rb) => guarded(self.timeout, rb(undo)).await,
                 None => Err("forward_only".to_string()),
@@ -161,7 +209,7 @@ impl Executor {
             match guarded(self.timeout, apply(params)).await {
                 Ok(undo) => {
                     let r = crate::new_id();
-                    st.undo.insert(r.clone(), (s.remedy.clone(), undo));
+                    st.keep(r.clone(), s.remedy.clone(), undo, SystemTime::now());
                     res.outcome = Outcome::Applied as i32;
                     res.undo_ref = r;
                 }
@@ -220,4 +268,64 @@ fn prune(st: &mut State, now: SystemTime) {
             .map(|d| d < Duration::from_secs(60))
             .unwrap_or(true)
     });
+    st.undo.retain(|_, k| {
+        now.duration_since(k.at)
+            .map(|d| d < UNDO_TTL)
+            .unwrap_or(true)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remedy::undo;
+
+    fn executor() -> Executor {
+        let bump = Remedy::new("bump", "d")
+            .apply(|_p| async { Ok(undo(1_u8)) })
+            .rollback(|_u| async { Ok(()) });
+        Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("bump".to_string(), bump)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn apply() -> TreatmentStep {
+        TreatmentStep {
+            action: Action::Apply as i32,
+            remedy: "bump".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_values_are_bounded_by_count_and_age() {
+        let exec = executor();
+        let mut st = State::default();
+        let mut refs = Vec::new();
+        for _ in 0..=MAX_UNDO {
+            let res = exec.run(&mut st, &apply(), Params::default()).await;
+            assert_eq!(res.outcome, Outcome::Applied as i32);
+            refs.push(res.undo_ref);
+        }
+        // The oldest was forgotten (a rollback of it is then refused by
+        // validation as an unknown undo_ref); the newest is kept.
+        assert_eq!(st.undo.len(), MAX_UNDO);
+        assert!(!st.undo.contains_key(&refs[0]));
+        assert!(st.undo.contains_key(&refs[1]));
+        assert!(st.undo.contains_key(&refs[MAX_UNDO]));
+
+        prune(
+            &mut st,
+            SystemTime::now() + UNDO_TTL - Duration::from_secs(60),
+        );
+        assert_eq!(st.undo.len(), MAX_UNDO);
+        prune(&mut st, SystemTime::now() + UNDO_TTL);
+        assert!(st.undo.is_empty());
+    }
 }
