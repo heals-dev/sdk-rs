@@ -1,0 +1,238 @@
+// heals probe protocol, v1. Spec: docs/14-protocol.md. Decision: ADR-0008.
+//
+// Rules for changing this file within v1:
+//   * Only add fields and enum values. Never renumber, rename or reuse a number.
+//   * Mark a removed field `reserved`.
+//   * Receivers ignore unknown fields.
+syntax = "proto3";
+
+package heals.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/heals-dev/app/protocol/gen/go/heals/v1;healsv1";
+
+// The probe dials out and opens one stream. Apps never open an inbound port.
+service ProbeLink {
+  rpc Connect(stream ProbeMessage) returns (stream HealerMessage);
+}
+
+// ---- Envelopes ------------------------------------------------------------
+
+message ProbeMessage {
+  oneof body {
+    Hello hello = 1;
+    SignalBatch signals = 2;
+    TreatmentResult treatment_result = 3;
+    QueryResult query_result = 4;
+    Heartbeat heartbeat = 5;
+  }
+}
+
+message HealerMessage {
+  oneof body {
+    Welcome welcome = 1;
+    TreatmentRequest treatment = 2;
+    Query query = 3;
+    Heartbeat heartbeat = 4;
+    Refusal refusal = 5;
+    BatchAck batch_ack = 6;
+  }
+}
+
+// ---- Session --------------------------------------------------------------
+
+// First message from the probe.
+message Hello {
+  string patient = 1;
+  string probe_kind = 2;        // "beam", "k8s", "sdk-go", "sdk-python", ...
+  string probe_version = 3;
+  string protocol_version = 4;  // "1.0"
+  repeated RemedyDescriptor remedies = 5;
+  repeated string vitals = 6;
+  repeated string queries = 7;  // read-only queries this probe answers
+}
+
+message Welcome {
+  string session_id = 1;
+  google.protobuf.Timestamp server_time = 2;
+  uint32 max_batch_size = 3;
+  uint32 heartbeat_seconds = 4;
+  // The healer's protocol version (1.2+). A healer that sets it acknowledges
+  // every SignalBatch that carries a batch_id.
+  string protocol_version = 5;
+}
+
+// The healer will not serve this probe, for example an unsupported major version.
+message Refusal {
+  string reason = 1;
+  string detail = 2;
+}
+
+message Heartbeat {
+  google.protobuf.Timestamp at = 1;
+}
+
+// ---- Remedies (mirrors HealCore.Remedy) -----------------------------------
+
+enum Domain {
+  DOMAIN_UNSPECIFIED = 0;
+  DOMAIN_APP = 1;
+  DOMAIN_INFRA = 2;
+  DOMAIN_OPS = 3;
+}
+
+enum Reversibility {
+  REVERSIBILITY_UNSPECIFIED = 0;
+  REVERSIBILITY_REVERSIBLE = 1;
+  REVERSIBILITY_COMPENSATABLE = 2;
+  REVERSIBILITY_FORWARD_ONLY = 3;
+}
+
+enum BlastRadius {
+  BLAST_RADIUS_UNSPECIFIED = 0;
+  BLAST_RADIUS_PROCESS = 1;
+  BLAST_RADIUS_SUBTREE = 2;
+  BLAST_RADIUS_APPLICATION = 3;
+  BLAST_RADIUS_NODE = 4;
+  BLAST_RADIUS_EXTERNAL = 5;
+}
+
+message RemedyDescriptor {
+  string name = 1;
+  Domain domain = 2;
+  uint32 level = 3;  // 0-4
+  Reversibility reversibility = 4;
+  BlastRadius blast_radius = 5;
+  string description = 6;
+  string params_schema = 7;  // JSON Schema, as JSON text; empty means no params
+}
+
+// ---- Signals (CloudEvents 1.0 attributes + heals extensions) ---------------
+
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_DEBUG = 1;
+  SEVERITY_INFO = 2;
+  SEVERITY_WARNING = 3;
+  SEVERITY_ERROR = 4;
+  SEVERITY_CRITICAL = 5;
+}
+
+message Signal {
+  // CloudEvents
+  string id = 1;
+  string source = 2;
+  string type = 3;     // "heals.signal.crash", "heals.signal.supervisor_gave_up", ...
+  string subject = 4;
+  google.protobuf.Timestamp time = 5;
+  google.protobuf.Struct data = 6;
+  // heals extensions
+  string patient = 7;
+  Severity severity = 8;
+  string fingerprint = 9;  // advisory; the healer recomputes it
+}
+
+message SignalBatch {
+  repeated Signal signals = 1;
+  uint64 dropped = 2;  // signals dropped locally since the last batch (buffer full)
+  // Per-probe sequence number (1.2+); 0 asks for no acknowledgement. A probe
+  // keeps the batch until the healer acknowledges it and resends it, with the
+  // same id and signals, after a reconnect. Redelivered signals are ignored by
+  // signal id, so a resend never counts twice.
+  uint64 batch_id = 3;
+}
+
+// The healer has handled every signal of a batch: stored, or rejected for
+// good (invalid, another patient's). With retry, at least one signal failed
+// for a reason that may pass (its incident was unavailable): the probe keeps
+// the batch and sends it again later.
+message BatchAck {
+  uint64 batch_id = 1;
+  uint32 accepted = 2;
+  uint32 rejected = 3;
+  bool retry = 4;
+}
+
+// ---- Treatments -----------------------------------------------------------
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_APPLY = 1;
+  ACTION_ROLLBACK = 2;
+}
+
+// What the healer signs. Serialized into SignedEnvelope.payload.
+message TreatmentStep {
+  string treatment_id = 1;
+  uint32 step_index = 2;
+  string patient = 3;
+  Action action = 4;
+  string remedy = 5;
+  google.protobuf.Struct params = 6;
+  string undo_ref = 7;  // for ACTION_ROLLBACK
+  google.protobuf.Timestamp issued_at = 8;
+  google.protobuf.Timestamp expires_at = 9;
+  bytes nonce = 10;     // 16 random bytes
+}
+
+message SignedEnvelope {
+  bytes payload = 1;    // serialized TreatmentStep
+  string key_id = 2;    // which pinned healer key signed it
+  bytes signature = 3;  // over payload, with `algorithm`
+  // "ml-dsa-87" (CNSA 2.0, default), "ecdsa-p384-sha384" (CNSA 1.0) or
+  // "ed25519" (legacy; refused unless a probe explicitly allows it). Must
+  // match the algorithm the probe pinned for key_id. Added in protocol 1.1.
+  string algorithm = 4;
+}
+
+message TreatmentRequest {
+  SignedEnvelope envelope = 1;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_APPLIED = 1;
+  OUTCOME_ROLLED_BACK = 2;
+  OUTCOME_REJECTED = 3;
+  OUTCOME_FAILED = 4;
+}
+
+// Why a probe refused to run a step. Checked in this order (docs/14-protocol.md).
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  REJECT_REASON_BAD_SIGNATURE = 1;
+  REJECT_REASON_PATIENT_MISMATCH = 2;
+  REJECT_REASON_EXPIRED = 3;
+  REJECT_REASON_REPLAY = 4;
+  REJECT_REASON_UNKNOWN_REMEDY = 5;
+  REJECT_REASON_KILL_SWITCH = 6;
+  REJECT_REASON_RATE_LIMITED = 7;
+  REJECT_REASON_INVALID_PARAMS = 8;
+}
+
+message TreatmentResult {
+  string treatment_id = 1;
+  uint32 step_index = 2;
+  Outcome outcome = 3;
+  RejectReason reject_reason = 4;
+  string detail = 5;
+  string undo_ref = 6;  // opaque; the probe keeps the real undo data
+  uint32 duration_ms = 7;
+}
+
+// ---- Read-only queries ----------------------------------------------------
+
+message Query {
+  string query_id = 1;
+  string name = 2;  // must be one the probe listed in Hello.queries
+  google.protobuf.Struct args = 3;
+}
+
+message QueryResult {
+  string query_id = 1;
+  bool ok = 2;
+  google.protobuf.Struct result = 3;
+  string error = 4;
+}

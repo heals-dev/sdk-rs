@@ -1,0 +1,333 @@
+//! The probe against a fake healer over real gRPC.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use common::{Acks, HealerKey, Step, healer_key, is_batch, is_hello, is_result, start};
+use heals::pb::{self, Outcome, RejectReason, healer_message, probe_message};
+use heals::{Config, Probe, Remedy, Signal, undo};
+
+fn config(addr: std::net::SocketAddr) -> Config {
+    let mut c = Config::new("inventory", addr.to_string());
+    c.flush_every = Duration::from_millis(20);
+    c.min_backoff = Duration::from_millis(20);
+    c.max_backoff = Duration::from_millis(300);
+    c
+}
+
+/// A reversible counter remedy, a refusing one, and ones that panic or hang.
+fn remedies(probe: &Probe, count: Arc<AtomicI64>) {
+    let c1 = count.clone();
+    probe
+        .remedy(
+            Remedy::new("flush_cache", "Flush the stock cache.")
+                .level(2)
+                .validate(|p| {
+                    if p.get("bad") == Some(&serde_json::Value::Bool(true)) {
+                        Err("bad".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .apply(move |_| {
+                    let c = c1.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(undo(1_i64))
+                    }
+                })
+                .rollback(move |u| {
+                    let c = count.clone();
+                    async move {
+                        c.fetch_sub(*u.downcast_ref::<i64>().unwrap(), Ordering::SeqCst);
+                        Ok(())
+                    }
+                }),
+        )
+        .unwrap();
+    probe
+        .remedy(
+            Remedy::new("explode", "Panics.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .apply(|_| async { panic!("remedy blew up") }),
+        )
+        .unwrap();
+    probe
+        .remedy(
+            Remedy::new("hang", "Never returns.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .apply(|_| async {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Ok(undo(()))
+                }),
+        )
+        .unwrap();
+}
+
+async fn ready(probe: &Probe) {
+    for _ in 0..200 {
+        if probe.status().state == "ready" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("probe never got ready: {:?}", probe.status());
+}
+
+async fn wait_pending(probe: &Probe, n: usize) {
+    for _ in 0..200 {
+        if probe.status().pending == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("pending never became {n}: {:?}", probe.status());
+}
+
+fn result(m: pb::ProbeMessage) -> pb::TreatmentResult {
+    match m.body {
+        Some(probe_message::Body::TreatmentResult(r)) => r,
+        other => panic!("not a result: {other:?}"),
+    }
+}
+
+async fn treat(h: &mut common::Running, env: pb::SignedEnvelope) -> pb::TreatmentResult {
+    h.send(healer_message::Body::Treatment(pb::TreatmentRequest {
+        envelope: Some(env),
+    }))
+    .await;
+    result(h.next(is_result).await)
+}
+
+#[tokio::test]
+async fn hello_carries_remedies_and_batches_are_acknowledged() {
+    let mut h = start(None, Acks::All).await;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    remedies(&probe, Arc::new(AtomicI64::new(0)));
+    probe.start();
+
+    let hello = match h.next(is_hello).await.body {
+        Some(probe_message::Body::Hello(hello)) => hello,
+        _ => unreachable!(),
+    };
+    assert_eq!(hello.probe_kind, "sdk-rs");
+    assert_eq!(hello.protocol_version, "1.2");
+    let names: Vec<_> = hello.remedies.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["explode", "flush_cache", "hang"]);
+    ready(&probe).await;
+
+    probe
+        .signal(
+            Signal::new("crash", "cache")
+                .subject("stock")
+                .data("reason", "stuck"),
+        )
+        .unwrap();
+    probe.crash("cache", "stock", &"timeout").unwrap();
+    let batch = match h.next(is_batch).await.body {
+        Some(probe_message::Body::Signals(b)) => b,
+        _ => unreachable!(),
+    };
+    assert_eq!(batch.batch_id, 1);
+    let s = &batch.signals[0];
+    assert_eq!(
+        (s.r#type.as_str(), s.patient.as_str()),
+        ("heals.signal.crash", "inventory")
+    );
+    assert_eq!(
+        s.fingerprint,
+        heals::fingerprint::of("inventory", "crash", "cache", "stock")
+    );
+    wait_pending(&probe, 0).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unacknowledged_batch_is_sent_again_after_a_reconnect() {
+    let mut h = start(None, Acks::None).await;
+    let addr = h.addr;
+    let probe = Probe::new(config(addr)).unwrap();
+    probe.start();
+    ready(&probe).await;
+
+    probe.signal(Signal::new("crash", "cache")).unwrap();
+    let first = match h.next(is_batch).await.body {
+        Some(probe_message::Body::Signals(b)) => b,
+        _ => unreachable!(),
+    };
+    wait_pending(&probe, 1).await;
+    h.stop().await;
+
+    let mut h2 = start(Some(addr), Acks::All).await;
+    let again = match h2.next(is_batch).await.body {
+        Some(probe_message::Body::Signals(b)) => b,
+        _ => unreachable!(),
+    };
+    assert_eq!(again.batch_id, first.batch_id);
+    assert_eq!(again.signals[0].id, first.signals[0].id);
+    wait_pending(&probe, 0).await;
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn a_retry_ack_sends_the_batch_again_at_the_next_heartbeat() {
+    let mut h = start(None, Acks::RetryOnce).await;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    ready(&probe).await;
+    probe.signal(Signal::new("crash", "cache")).unwrap();
+    let a = h.next(is_batch).await;
+    let b = h.next(is_batch).await;
+    assert_eq!(a, b);
+    wait_pending(&probe, 0).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn pending_is_bounded_and_the_oldest_is_reported_dropped() {
+    let mut h = start(None, Acks::None).await;
+    let mut cfg = config(h.addr);
+    cfg.max_pending = 2;
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    ready(&probe).await;
+    for _ in 0..3 {
+        probe.signal(Signal::new("crash", "cache")).unwrap();
+        h.next(is_batch).await;
+    }
+    wait_pending(&probe, 2).await;
+    probe.signal(Signal::new("crash", "cache")).unwrap();
+    let b = match h.next(is_batch).await.body {
+        Some(probe_message::Body::Signals(b)) => b,
+        _ => unreachable!(),
+    };
+    assert_eq!((b.batch_id, b.dropped), (4, 1));
+    h.stop().await;
+}
+
+async fn treated_probe(
+    extra: impl FnOnce(&mut Config),
+) -> (common::Running, Probe, HealerKey, Arc<AtomicI64>) {
+    let h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_millis(200);
+    extra(&mut cfg);
+    let probe = Probe::new(cfg).unwrap();
+    let count = Arc::new(AtomicI64::new(0));
+    remedies(&probe, count.clone());
+    probe.start();
+    ready(&probe).await;
+    (h, probe, key, count)
+}
+
+#[tokio::test]
+async fn a_signed_step_runs_and_its_undo_ref_rolls_it_back_once() {
+    let (mut h, _probe, key, count) = treated_probe(|_| {}).await;
+    let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    assert_eq!(r.outcome, Outcome::Applied as i32);
+    assert_eq!(r.undo_ref.len(), 32);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    let undo = |k: &HealerKey| {
+        let mut s = Step::apply("flush_cache");
+        s.action = pb::Action::Rollback;
+        s.undo_ref = r.undo_ref.clone();
+        s.sign(&k.sk)
+    };
+    let back = treat(&mut h, undo(&key)).await;
+    assert_eq!(back.outcome, Outcome::RolledBack as i32);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let again = treat(&mut h, undo(&key)).await;
+    assert_eq!(again.reject_reason, RejectReason::InvalidParams as i32);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn each_check_refuses_and_nothing_runs() {
+    let (mut h, probe, key, count) = treated_probe(|c| c.max_treatments_per_minute = 3).await;
+    let other = healer_key(9);
+    let refused = |r: pb::TreatmentResult, want: RejectReason| {
+        assert_eq!(r.outcome, Outcome::Rejected as i32, "{want:?}");
+        assert_eq!(r.reject_reason, want as i32);
+    };
+    refused(
+        treat(&mut h, Step::apply("flush_cache").sign(&other.sk)).await,
+        RejectReason::BadSignature,
+    );
+    let mut s = Step::apply("flush_cache");
+    s.patient = "payments".into();
+    refused(
+        treat(&mut h, s.sign(&key.sk)).await,
+        RejectReason::PatientMismatch,
+    );
+    let mut s = Step::apply("flush_cache");
+    s.expires_in = -120;
+    refused(treat(&mut h, s.sign(&key.sk)).await, RejectReason::Expired);
+    refused(
+        treat(&mut h, Step::apply("drop_tables").sign(&key.sk)).await,
+        RejectReason::UnknownRemedy,
+    );
+    let mut s = Step::apply("flush_cache");
+    s.params = serde_json::json!({"bad": true});
+    refused(
+        treat(&mut h, s.sign(&key.sk)).await,
+        RejectReason::InvalidParams,
+    );
+    probe.set_kill_switch(true);
+    refused(
+        treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await,
+        RejectReason::KillSwitch,
+    );
+    probe.set_kill_switch(false);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    let once = Step::apply("flush_cache").sign(&key.sk);
+    assert_eq!(
+        treat(&mut h, once.clone()).await.outcome,
+        Outcome::Applied as i32
+    );
+    refused(treat(&mut h, once).await, RejectReason::Replay);
+    treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    refused(
+        treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await,
+        RejectReason::RateLimited,
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_remedy_that_panics_or_hangs_fails_and_the_probe_carries_on() {
+    let (mut h, probe, key, count) = treated_probe(|_| {}).await;
+    let r = treat(&mut h, Step::apply("explode").sign(&key.sk)).await;
+    assert_eq!(
+        (r.outcome, r.detail.as_str()),
+        (Outcome::Failed as i32, "remedy panicked")
+    );
+    let r = treat(&mut h, Step::apply("hang").sign(&key.sk)).await;
+    assert_eq!(
+        (r.outcome, r.detail.as_str()),
+        (Outcome::Failed as i32, "deadline exceeded")
+    );
+    let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    assert_eq!(r.outcome, Outcome::Applied as i32);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.status().state, "ready");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn without_pinned_keys_nothing_runs() {
+    let (mut h, _probe, _key, count) = treated_probe(|c| c.healer_keys.clear()).await;
+    let key = healer_key(7);
+    let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    assert_eq!(r.reject_reason, RejectReason::BadSignature as i32);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}
