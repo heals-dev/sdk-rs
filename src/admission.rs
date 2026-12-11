@@ -102,6 +102,11 @@ pub struct Context<'a> {
     /// so a restart soon after a step was issued can't readmit it. Every
     /// probe sets it; `None` sets no bound.
     pub store_started_at: Option<SystemTime>,
+    /// The probe's current session (`Welcome.session_id`). A step issued for
+    /// another session, or for none, is a replay: a restart or reconnect
+    /// starts a new session, so a captured step can't run again, whatever its
+    /// times say (protocol 1.3). Empty admits nothing.
+    pub session_id: &'a str,
     pub seen_nonce: &'a dyn Fn(&[u8]) -> bool,
     pub registered: &'a dyn Fn(&str) -> bool,
     pub kill_switch: bool,
@@ -121,7 +126,11 @@ pub fn admit(env: &SignedEnvelope, ctx: Context<'_>) -> Result<TreatmentStep, Re
         Some(Reason::PatientMismatch)
     } else if !fresh(&step, ctx.now, ctx.store_started_at) {
         Some(Reason::Expired)
-    } else if (ctx.seen_nonce)(&step.nonce) {
+    } else if ctx.session_id.is_empty()
+        || step.session_id != ctx.session_id
+        || (ctx.seen_nonce)(&step.nonce)
+    {
+        // Another session (or none) is a replay too (protocol 1.3).
         Some(Reason::Replay)
     } else if !(ctx.registered)(&step.remedy) {
         Some(Reason::UnknownRemedy)

@@ -24,7 +24,7 @@ use crate::tls::Tls;
 use crate::treat::Executor;
 
 /// The probe protocol version this link speaks.
-pub const PROTOCOL_VERSION: &str = "1.2";
+pub const PROTOCOL_VERSION: &str = "1.3";
 
 /// How many treatment steps may run at once. A request past it is answered
 /// REJECTED (rate_limited) without starting any work, so a healer can't make
@@ -262,6 +262,8 @@ impl Link {
             Err(e) => return Down::Lost(e.to_string()),
         };
         self.set_status("ready", &welcome.session_id);
+        // Treatments are admitted only for this session (protocol 1.3).
+        let session = welcome.session_id.clone();
         self.lock().acks = acknowledges(&welcome.protocol_version);
         if let Err(e) = self.resend_pending(&tx).await {
             return Down::Lost(e);
@@ -295,11 +297,11 @@ impl Link {
                                 }
                                 continue;
                             };
-                            let (exec, patient, rtx) = (self.exec.clone(), self.cfg.patient.clone(), results_tx.clone());
+                            let (exec, patient, session, rtx) = (self.exec.clone(), self.cfg.patient.clone(), session.clone(), results_tx.clone());
                             // When the session ends its receiver is dropped, so
                             // this send fails at once instead of waiting.
                             tokio::spawn(async move {
-                                let res = exec.handle(&patient, &env).await;
+                                let res = exec.handle(&patient, &session, &env).await;
                                 let _ = rtx.send(res).await;
                                 drop(permit);
                             });

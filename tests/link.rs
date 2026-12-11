@@ -114,7 +114,7 @@ async fn hello_carries_remedies_and_batches_are_acknowledged() {
         _ => unreachable!(),
     };
     assert_eq!(hello.probe_kind, "sdk-rs");
-    assert_eq!(hello.protocol_version, "1.2");
+    assert_eq!(hello.protocol_version, "1.3");
     let names: Vec<_> = hello.remedies.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["explode", "flush_cache", "hang"]);
     ready(&probe).await;
@@ -430,6 +430,51 @@ async fn a_step_from_before_a_restart_is_refused() {
     ready(&probe).await;
     let again = treat(&mut h, env).await;
     assert_eq!(again.reject_reason, RejectReason::Expired as i32);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    h.stop().await;
+}
+
+/// Protocol 1.3: a step runs only on the session it was issued for. Another
+/// session or none is a replay.
+#[tokio::test]
+async fn a_step_for_another_session_is_a_replay() {
+    let (mut h, _probe, key, count) = treated_probe(|_| {}).await;
+    for session in ["s-0", ""] {
+        let mut s = Step::apply("flush_cache");
+        s.session = session.into();
+        let r = treat(&mut h, s.sign(&key.sk)).await;
+        assert_eq!(
+            r.reject_reason,
+            RejectReason::Replay as i32,
+            "session {session:?}"
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}
+
+/// The audit's case: a step dated ahead of the probe's clock (allowed up to
+/// 30 s) runs, then the probe restarts before that time. The new nonce store
+/// is older than the step, so only the new session stops it running again.
+#[tokio::test]
+async fn a_future_dated_step_cant_run_again_after_a_restart() {
+    let (mut h, probe, key, count) = treated_probe(|_| {}).await;
+    let mut ahead = Step::apply("flush_cache");
+    ahead.issued_in = 20;
+    ahead.expires_in = 80;
+    let env = ahead.sign(&key.sk);
+    assert_eq!(
+        treat(&mut h, env.clone()).await.outcome,
+        Outcome::Applied as i32
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    *h.healer.session.lock().unwrap() = "s-2".into();
+    probe.stop();
+    probe.start();
+    ready(&probe).await;
+    let again = treat(&mut h, env).await;
+    assert_eq!(again.reject_reason, RejectReason::Replay as i32);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     h.stop().await;
 }

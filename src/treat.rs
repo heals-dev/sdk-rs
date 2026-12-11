@@ -57,8 +57,15 @@ impl Executor {
         }
     }
 
-    /// Admits and runs one step for `patient`; always returns a result.
-    pub(crate) async fn handle(&self, patient: &str, env: &SignedEnvelope) -> TreatmentResult {
+    /// Admits and runs one step for `patient` that arrived on the link session
+    /// `session` (`Welcome.session_id`; a step issued for any other session
+    /// is a replay); always returns a result.
+    pub(crate) async fn handle(
+        &self,
+        patient: &str,
+        session: &str,
+        env: &SignedEnvelope,
+    ) -> TreatmentResult {
         let mut guard = self.state.lock().await;
         let now = SystemTime::now();
         prune(&mut guard, now);
@@ -93,6 +100,7 @@ impl Executor {
                     patient,
                     now,
                     store_started_at: Some(self.started),
+                    session_id: session,
                     seen_nonce: &seen,
                     registered: &registered,
                     kill_switch: self.kill.load(Ordering::SeqCst),

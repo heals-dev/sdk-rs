@@ -34,14 +34,15 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   only to a healer on loopback (127.0.0.0/8, `::1`, `localhost`);
   `Probe::new` refuses any other address.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
-  acknowledges them, and sent again after a reconnect (protocol 1.2).
+  acknowledges them, and sent again after a reconnect (protocol 1.2 and later).
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew; a step issued more than 30 s in the
   future, valid for more than 300 s, or issued before the probe last started
-  is expired too, so a captured step can't be replayed after a restart or a
-  stop/start),
-  not replayed, a registered remedy, the kill switch off
+  is expired too), issued for this link's session and not replayed (every
+  step names the session it was issued for; a restart, stop/start or
+  reconnect starts a new one, so a captured step can't run again), a
+  registered remedy, the kill switch off
   (`probe.set_kill_switch`), within the rate limit (6 a minute), and the
   remedy's own `validate`. A remedy runs in its own task with a deadline
   (10 s): a panic or an overrun is reported as a failure, never a crash of
@@ -99,7 +100,7 @@ The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
 there copies the definition and the vectors into each SDK repository.
 `tools/ci.sh` runs the same checks as CI.
 
-Status: first version, protocol 1.2. Not published yet.
+Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not published yet.
 
 ## Known limits
 

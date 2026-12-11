@@ -32,6 +32,8 @@ pub struct FakeHealer {
     retried: Arc<Mutex<bool>>,
     /// The current session's sender, for pushing treatments.
     pub out: Arc<Mutex<Option<OutTx>>>,
+    /// The session id the next Welcome names (protocol 1.3 binds steps to it).
+    pub session: Arc<Mutex<String>>,
 }
 
 type Out = Pin<Box<dyn Stream<Item = Result<pb::HealerMessage, Status>> + Send>>;
@@ -58,10 +60,10 @@ impl probe_link_server::ProbeLink for FakeHealer {
                 match m.body {
                     Some(probe_message::Body::Hello(_)) => {
                         let w = pb::Welcome {
-                            session_id: "s-1".into(),
+                            session_id: me.session.lock().unwrap().clone(),
                             max_batch_size: 10,
                             heartbeat_seconds: 1,
-                            protocol_version: "1.2".into(),
+                            protocol_version: "1.3".into(),
                             ..Default::default()
                         };
                         let _ = tx
@@ -105,6 +107,7 @@ impl FakeHealer {
             acks: Acks::All,
             retried: Arc::new(Mutex::new(false)),
             out: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new("s-1".into())),
         }
     }
 }
@@ -157,6 +160,7 @@ pub async fn start(addr: Option<SocketAddr>, acks: Acks) -> Running {
         acks,
         retried: Arc::new(Mutex::new(false)),
         out: Arc::new(Mutex::new(None)),
+        session: Arc::new(Mutex::new("s-1".into())),
     };
     let (stop_tx, stop_rx) = oneshot::channel();
     let svc = probe_link_server::ProbeLinkServer::new(healer.clone());
@@ -218,6 +222,8 @@ pub struct Step {
     /// Seconds after now the step is issued (negative: in the past).
     pub issued_in: i64,
     pub nonce: [u8; 16],
+    /// The session the step is issued for; the fake healer's is "s-1".
+    pub session: String,
 }
 
 impl Step {
@@ -231,6 +237,7 @@ impl Step {
             expires_in: 60,
             issued_in: 0,
             nonce: rand::random(),
+            session: "s-1".into(),
         }
     }
 
@@ -274,6 +281,7 @@ impl Step {
             ),
             expires_at: Some(expires.into()),
             nonce: self.nonce.to_vec(),
+            session_id: self.session.clone(),
         };
         let payload = step.encode_to_vec();
         let sig: ml_dsa::Signature<MlDsa87> = sk.sign(&payload);
