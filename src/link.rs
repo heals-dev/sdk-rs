@@ -15,7 +15,10 @@
 //! healer. Connecting (TCP and TLS) and the Welcome each have a deadline, a
 //! message from the healer may be at most [`MAX_RECV_BYTES`], and a batch
 //! carries at most [`MAX_BATCH_BYTES`] (a signal over [`MAX_SIGNAL_BYTES`] is
-//! dropped and counted).
+//! dropped and counted when it is reported, so the buffer never holds one).
+//! A send to the healer that can't go out within [`SEND_TIMEOUT`] (a healer
+//! that stops granting HTTP/2 window) ends the session like a lost
+//! connection: the link reconnects with backoff.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
@@ -52,6 +55,8 @@ pub const MAX_RECV_BYTES: usize = 4 << 20;
 pub const MAX_SIGNAL_BYTES: usize = 64 << 10;
 /// The most a batch carries, encoded.
 pub const MAX_BATCH_BYTES: usize = 1 << 20;
+/// How long one message to the healer may wait to go out.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Refuses a plaintext link (no TLS) to a healer that is not on loopback: a
 /// 127.0.0.0/8 or `::1` address, or a name whose every address is one of
@@ -188,9 +193,16 @@ impl Link {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Buffers a signal, dropping the oldest when the buffer is full.
+    /// Buffers a signal, dropping the oldest when the buffer is full. A signal
+    /// over [`MAX_SIGNAL_BYTES`] is dropped and counted here, not kept until
+    /// the healer is reachable.
     pub(crate) fn enqueue(&self, s: pb::Signal) {
+        let too_big = s.encoded_len() > MAX_SIGNAL_BYTES;
         let mut st = self.lock();
+        if too_big {
+            st.dropped += 1;
+            return;
+        }
         st.buf.push_back(s);
         while st.buf.len() > self.cfg.max_buffer {
             st.buf.pop_front();
@@ -226,7 +238,7 @@ impl Link {
             let wait = match &down {
                 Down::Refused => self.cfg.max_backoff,
                 Down::Lost(e) => {
-                    tracing::debug!(patient = %self.cfg.patient, error = %e, "heals: healer link down");
+                    tracing::debug!(patient = %self.cfg.patient, error = %crate::logged(e), "heals: healer link down");
                     backoff
                 }
             };
@@ -310,12 +322,8 @@ impl Link {
             remedies: self.cfg.remedies.clone(),
             ..Default::default()
         };
-        if tx
-            .send(msg(probe_message::Body::Hello(hello)))
-            .await
-            .is_err()
-        {
-            return Down::Lost("stream closed".into());
+        if let Err(e) = send(&tx, msg(probe_message::Body::Hello(hello))).await {
+            return Down::Lost(e);
         }
         let opened = tokio::time::timeout(WELCOME_TIMEOUT, async {
             let mut inbound = ProbeLinkClient::new(channel)
@@ -339,14 +347,14 @@ impl Link {
             Ok(Some(pb::HealerMessage {
                 body: Some(healer_message::Body::Refusal(r)),
             })) => {
-                tracing::warn!(patient = %self.cfg.patient, reason = %r.reason, detail = %r.detail, "heals: healer refused this probe");
+                tracing::warn!(patient = %self.cfg.patient, reason = %crate::logged(&r.reason), detail = %crate::logged(&r.detail), "heals: healer refused this probe");
                 return Down::Refused;
             }
             Ok(other) => return Down::Lost(format!("expected Welcome, got {other:?}")),
             Err(e) => return Down::Lost(e.to_string()),
         };
         if !own_session(&welcome.session_id, &nonce) {
-            tracing::warn!(patient = %self.cfg.patient, session = %welcome.session_id, "heals: Welcome isn't for this connection; reconnecting");
+            tracing::warn!(patient = %self.cfg.patient, session = %crate::logged(&welcome.session_id), "heals: Welcome isn't for this connection; reconnecting");
             return Down::Lost("welcome for another connection".into());
         }
         self.set_status("ready", &welcome.session_id);
@@ -380,8 +388,8 @@ impl Link {
                             let Ok(permit) = self.slots.clone().try_acquire_owned() else {
                                 tracing::warn!(patient = %self.cfg.patient, max = MAX_TREATMENTS, "heals: treatment refused: too many in flight");
                                 let busy = crate::treat::rejected(&env, None, crate::admission::Reason::RateLimited);
-                                if tx.send(msg(probe_message::Body::TreatmentResult(busy))).await.is_err() {
-                                    return Down::Lost("stream closed".into());
+                                if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(busy))).await {
+                                    return Down::Lost(e);
                                 }
                                 continue;
                             };
@@ -401,14 +409,14 @@ impl Link {
                     Err(e) => return Down::Lost(e.to_string()),
                 },
                 Some(res) = results.recv() => {
-                    if tx.send(msg(probe_message::Body::TreatmentResult(res))).await.is_err() {
-                        return Down::Lost("stream closed".into());
+                    if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(res))).await {
+                        return Down::Lost(e);
                     }
                 }
                 _ = beat.tick() => {
                     let at = Some(std::time::SystemTime::now().into());
-                    if tx.send(msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await.is_err() {
-                        return Down::Lost("stream closed".into());
+                    if let Err(e) = send(&tx, msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await {
+                        return Down::Lost(e);
                     }
                     if let Err(e) = self.resend_retries(&tx).await {
                         return Down::Lost(e);
@@ -440,15 +448,11 @@ impl Link {
                 batch_id: 0,
             };
             let kept = self.keep(&mut batch);
-            if tx
-                .send(msg(probe_message::Body::Signals(batch.clone())))
-                .await
-                .is_err()
-            {
+            if let Err(e) = send(tx, msg(probe_message::Body::Signals(batch.clone()))).await {
                 if !kept {
                     self.put_back(batch);
                 }
-                return Err("stream closed".into());
+                return Err(e);
             }
             self.lock().sent += count;
         }
@@ -534,11 +538,24 @@ impl Link {
 
 async fn send_all(tx: &Tx, batches: Vec<pb::SignalBatch>) -> Result<(), String> {
     for b in batches {
-        tx.send(msg(probe_message::Body::Signals(b)))
-            .await
-            .map_err(|_| "stream closed".to_string())?;
+        send(tx, msg(probe_message::Body::Signals(b))).await?;
     }
     Ok(())
+}
+
+/// Sends one message to the healer; one that can't go out within
+/// [`SEND_TIMEOUT`] is an error, so a stalled stream ends the session.
+async fn send(tx: &Tx, m: pb::ProbeMessage) -> Result<(), String> {
+    send_within(tx, m, SEND_TIMEOUT).await
+}
+
+async fn send_within(tx: &Tx, m: pb::ProbeMessage, wait: Duration) -> Result<(), String> {
+    use mpsc::error::SendTimeoutError;
+    match tx.send_timeout(m, wait).await {
+        Ok(()) => Ok(()),
+        Err(SendTimeoutError::Closed(_)) => Err("stream closed".into()),
+        Err(SendTimeoutError::Timeout(_)) => Err(format!("send stalled for {wait:?}")),
+    }
 }
 
 /// The next batch: at most `max_batch` signals and [`MAX_BATCH_BYTES`]
@@ -658,6 +675,29 @@ mod tests {
         assert!(size <= MAX_BATCH_BYTES && !first.is_empty() && first.len() < 20);
         let rest = take(&mut st, 500);
         assert_eq!(first.len() + rest.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_send_is_an_error_not_a_hang() {
+        let (tx, rx) = mpsc::channel(1);
+        let beat = || msg(probe_message::Body::Heartbeat(pb::Heartbeat::default()));
+        send_within(&tx, beat(), Duration::from_millis(50))
+            .await
+            .unwrap();
+        // The channel is full and nothing reads it, as when the healer
+        // withholds HTTP/2 window.
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_within(&tx, beat(), Duration::from_millis(50)),
+        )
+        .await
+        .expect("a stalled send must not hang the session");
+        assert!(stalled.unwrap_err().contains("stalled"));
+        drop(rx);
+        assert_eq!(
+            send(&tx, beat()).await.unwrap_err(),
+            "stream closed".to_string()
+        );
     }
 
     #[test]

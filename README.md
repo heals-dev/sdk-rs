@@ -35,7 +35,10 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   whose every address is loopback (the probe then dials that address);
   `Probe::new` refuses any other address. Connecting (TCP and TLS) and the
   healer's Welcome each have a 10 s deadline, and a message from the healer
-  may be at most 4 MiB (`MAX_RECV_BYTES`).
+  may be at most 4 MiB (`MAX_RECV_BYTES`). A message to the healer that
+  can't go out within 10 s (a stalled stream) counts as a lost connection:
+  the probe reconnects with backoff. Text from the healer is logged escaped
+  and cut to 200 characters.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their
   hex, so a step signed for one connection never runs on another, whoever
@@ -43,7 +46,7 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect (protocol 1.2 and later).
   A batch carries at most 1 MiB; a signal over 64 KiB encoded is dropped and
-  counted.
+  counted when it is reported, never buffered.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew; a step issued more than 30 s in the

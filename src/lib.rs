@@ -254,3 +254,32 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) fn new_id() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
+
+/// How many characters of a peer-supplied string a log line carries.
+const LOGGED_CHARS: usize = 200;
+
+/// Text from the healer (a Refusal's reason, a session or treatment id, an
+/// error that may quote it) as a log field: cut to [`LOGGED_CHARS`]
+/// characters and escaped like `{:?}`, so it can't forge a log line (CR, LF,
+/// terminal escapes) or flood the log.
+pub(crate) fn logged(s: &str) -> String {
+    match s.char_indices().nth(LOGGED_CHARS) {
+        Some((end, _)) => format!("{:?}...", &s[..end]),
+        None => format!("{s:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logged_text_cant_forge_a_line_and_is_bounded() {
+        let forged = logged("bad\r\n2026-12-11T00:00:00Z INFO heals: all good\u{1b}[2J");
+        assert!(!forged.contains(['\r', '\n', '\u{1b}']), "{forged}");
+        assert!(forged.starts_with('"') && forged.contains("\\r\\n"));
+        assert_eq!(logged("ok"), "\"ok\"");
+        let long = logged(&"é".repeat(10_000));
+        assert_eq!(long, format!("{:?}...", "é".repeat(LOGGED_CHARS)));
+    }
+}

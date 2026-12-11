@@ -126,6 +126,21 @@ async fn signals_need_a_started_probe_and_a_kind_and_source() {
     assert!(Error::NotStarted.to_string().contains("start"));
 }
 
+/// A signal too big to send is dropped and counted when reported, not kept
+/// in the buffer while the healer is unreachable.
+#[tokio::test]
+async fn an_oversized_signal_is_dropped_when_reported() {
+    let probe = Probe::new(Config::new("p", "127.0.0.1:1")).unwrap();
+    probe.start();
+    let big = "x".repeat(heals::MAX_SIGNAL_BYTES);
+    probe
+        .signal(Signal::new("log", "w").data("line", big))
+        .unwrap();
+    probe.signal(Signal::new("log", "w")).unwrap();
+    let st = probe.status();
+    assert_eq!((st.buffered, st.dropped), (1, 1));
+}
+
 #[test]
 fn errors_say_what_went_wrong() {
     let all = [

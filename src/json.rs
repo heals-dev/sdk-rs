@@ -59,4 +59,21 @@ mod tests {
         assert_eq!(from_struct(Some(&to_struct(&m))), m);
         assert!(from_struct(None).is_empty());
     }
+
+    /// A healer can send a Value with no kind set (a map entry without a
+    /// value); it decodes as null, at any depth, never a panic.
+    #[test]
+    fn a_value_without_a_kind_is_null() {
+        let none = Value { kind: None };
+        let list = Value {
+            kind: Some(Kind::ListValue(ListValue {
+                values: vec![none.clone()],
+            })),
+        };
+        let s = Struct {
+            fields: [("a".to_string(), none), ("b".to_string(), list)].into(),
+        };
+        let m = from_struct(Some(&s));
+        assert_eq!(Json::Object(m), serde_json::json!({"a": null, "b": [null]}));
+    }
 }

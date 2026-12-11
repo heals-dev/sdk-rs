@@ -175,7 +175,7 @@ impl Executor {
             params.as_ref(),
         ) && let Err(e) = validated(self.timeout, check, p.clone()).await
         {
-            tracing::warn!(reason = Reason::InvalidParams.as_str(), patient = %self.patient, error = %e, "heals: treatment refused");
+            tracing::warn!(reason = Reason::InvalidParams.as_str(), patient = %self.patient, error = %crate::logged(&e), "heals: treatment refused");
             return rejected(env, Some(step), Reason::InvalidParams);
         }
         guard
@@ -191,7 +191,7 @@ impl Executor {
         let result = self
             .run(&mut guard, &step, params.unwrap_or_default())
             .await;
-        tracing::info!(treatment = %step.treatment_id, step = step.step_index, remedy = %step.remedy,
+        tracing::info!(treatment = %crate::logged(&step.treatment_id), step = step.step_index, remedy = %crate::logged(&step.remedy),
             outcome = ?Outcome::try_from(result.outcome).unwrap_or(Outcome::Unspecified), "heals: treatment step");
         result
     }
