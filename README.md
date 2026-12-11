@@ -126,11 +126,3 @@ Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not publi
 ## Known limits
 
 - Pending batches live in memory: a restart of the service loses them.
-
-## Trademarks
-
-Rust and the Rust logo are trademarks of the Rust Foundation. The logo above
-is the official Rust logo, unmodified, from
-[rust-lang/rust-artwork](https://github.com/rust-lang/rust-artwork), used
-under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). This SDK is
-not affiliated with or endorsed by the Rust project or the Rust Foundation.
