@@ -199,12 +199,27 @@ async fn pending_is_bounded_and_the_oldest_is_reported_dropped() {
         h.next(is_batch).await;
     }
     wait_pending(&probe, 2).await;
-    probe.signal(Signal::new("crash", "cache")).unwrap();
-    let b = match h.next(is_batch).await.body {
+    let batch = |m: pb::ProbeMessage| match m.body {
         Some(probe_message::Body::Signals(b)) => b,
         _ => unreachable!(),
     };
-    assert_eq!((b.batch_id, b.dropped), (4, 1));
+    // The given-up batch is reported once, in a batch of its own with no id.
+    let report = batch(h.next(is_batch).await);
+    assert_eq!(
+        (report.batch_id, report.dropped, report.signals.len()),
+        (0, 1, 0)
+    );
+    probe.signal(Signal::new("crash", "cache")).unwrap();
+    let b = batch(h.next(is_batch).await);
+    assert_eq!((b.batch_id, b.dropped), (4, 0));
+    // Batch 4 pushes out batch 2: one more report, then the link goes quiet.
+    let report = batch(h.next(is_batch).await);
+    assert_eq!((report.batch_id, report.dropped), (0, 1));
+    let more = tokio::time::timeout(Duration::from_millis(400), h.next(is_batch)).await;
+    assert!(
+        more.is_err(),
+        "the link keeps sending batches to a silent healer"
+    );
     h.stop().await;
 }
 

@@ -8,7 +8,9 @@
 //! PORT=18082 FAULT=stuck_cache HEALS_HEALER=127.0.0.1:7443 \
 //!   HEALS_HEALER_KEY=/path/to/healer.pub.json cargo run --example inventory
 //! ```
-//! With `HEALS_HEALER` unset it runs without a probe.
+//! With `HEALS_HEALER` unset it runs without a probe. For mutual TLS set
+//! `HEALS_TLS_CERT`, `HEALS_TLS_KEY`, `HEALS_TLS_CA` (and
+//! `HEALS_TLS_SERVER_NAME` when `HEALS_HEALER` is an IP address).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +34,18 @@ fn probe() -> Option<Arc<heals::Probe>> {
     let mut cfg = heals::Config::new("inventory", healer);
     if let Ok(key) = std::env::var("HEALS_HEALER_KEY") {
         cfg.healer_keys = vec![key.into()];
+    }
+    // Mutual TLS: this service's certificate and key, and the CA that pins the healer.
+    if let (Ok(cert), Ok(key), Ok(ca)) = (
+        std::env::var("HEALS_TLS_CERT"),
+        std::env::var("HEALS_TLS_KEY"),
+        std::env::var("HEALS_TLS_CA"),
+    ) {
+        let tls = heals::client_tls(cert, key, ca).expect("heals TLS files");
+        cfg.tls = Some(match std::env::var("HEALS_TLS_SERVER_NAME") {
+            Ok(name) => tls.server_name(name),
+            Err(_) => tls,
+        });
     }
     let probe = heals::Probe::new(cfg).expect("heals config");
     probe

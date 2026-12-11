@@ -343,7 +343,10 @@ impl Link {
     /// acknowledges. Past max_pending the oldest is given up.
     fn keep(&self, batch: &mut pb::SignalBatch) -> bool {
         let mut st = self.lock();
-        if !st.acks {
+        // A batch that only reports dropped signals is sent once, without an
+        // id, and not kept: keeping it would push out the next oldest batch,
+        // whose drop would make another such batch, and so on without end.
+        if !st.acks || batch.signals.is_empty() {
             return false;
         }
         batch.batch_id = st.next_batch;
