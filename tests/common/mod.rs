@@ -215,6 +215,8 @@ pub struct Step {
     pub undo_ref: String,
     pub params: serde_json::Value,
     pub expires_in: i64,
+    /// Seconds after now the step is issued (negative: in the past).
+    pub issued_in: i64,
     pub nonce: [u8; 16],
 }
 
@@ -227,6 +229,7 @@ impl Step {
             undo_ref: String::new(),
             params: serde_json::json!({}),
             expires_in: 60,
+            issued_in: 0,
             nonce: rand::random(),
         }
     }
@@ -261,7 +264,14 @@ impl Step {
                     .collect(),
             }),
             undo_ref: self.undo_ref.clone(),
-            issued_at: Some(now.into()),
+            issued_at: Some(
+                if self.issued_in >= 0 {
+                    now + Duration::from_secs(self.issued_in as u64)
+                } else {
+                    now - Duration::from_secs((-self.issued_in) as u64)
+                }
+                .into(),
+            ),
             expires_at: Some(expires.into()),
             nonce: self.nonce.to_vec(),
         };

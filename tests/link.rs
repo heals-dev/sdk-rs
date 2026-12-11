@@ -411,3 +411,41 @@ async fn steps_that_outlive_the_session_free_their_slots() {
     assert_eq!(count.load(Ordering::SeqCst), heals::MAX_TREATMENTS as i64);
     h.stop().await;
 }
+
+/// stop() then start() empties the nonce store; a step issued before the
+/// new start is refused (expired), so a captured step can't run twice.
+#[tokio::test]
+async fn a_step_from_before_a_restart_is_refused() {
+    let (mut h, probe, key, count) = treated_probe(|_| {}).await;
+    let env = Step::apply("flush_cache").sign(&key.sk);
+    assert_eq!(
+        treat(&mut h, env.clone()).await.outcome,
+        Outcome::Applied as i32
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    probe.stop();
+    probe.start();
+    ready(&probe).await;
+    let again = treat(&mut h, env).await;
+    assert_eq!(again.reject_reason, RejectReason::Expired as i32);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn steps_valid_too_long_or_from_the_future_are_expired() {
+    let (mut h, _probe, key, count) = treated_probe(|_| {}).await;
+    let mut too_long = Step::apply("flush_cache");
+    too_long.expires_in = 600;
+    let mut future = Step::apply("flush_cache");
+    future.issued_in = 120;
+    future.expires_in = 180;
+    for s in [too_long, future] {
+        let r = treat(&mut h, s.sign(&key.sk)).await;
+        assert_eq!(r.reject_reason, RejectReason::Expired as i32);
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}

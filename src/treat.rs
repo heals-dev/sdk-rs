@@ -20,6 +20,9 @@ pub(crate) struct Executor {
     per_minute: usize,
     timeout: Duration,
     kill: Arc<AtomicBool>,
+    /// When the nonce store was created: steps issued before it are refused,
+    /// so a restart or stop/start (an empty store) can't readmit a step.
+    started: SystemTime,
     state: Mutex<State>,
 }
 
@@ -49,6 +52,7 @@ impl Executor {
             per_minute,
             timeout,
             kill,
+            started: SystemTime::now(),
             state: Mutex::new(State::default()),
         }
     }
@@ -88,6 +92,7 @@ impl Executor {
                     allowed_algorithms: self.allowed.as_deref(),
                     patient,
                     now,
+                    store_started_at: Some(self.started),
                     seen_nonce: &seen,
                     registered: &registered,
                     kill_switch: self.kill.load(Ordering::SeqCst),

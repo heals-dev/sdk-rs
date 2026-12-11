@@ -19,6 +19,12 @@ struct Pki {
 }
 
 fn pki() -> Pki {
+    pki_with(&[heals::HEALER_ID])
+}
+
+/// A CA, a healer certificate for localhost with these URI SANs, and a
+/// probe's certificate.
+fn pki_with(healer_uris: &[&str]) -> Pki {
     let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -34,7 +40,13 @@ fn pki() -> Pki {
             key.serialize_pem(),
         )
     };
-    let server = leaf(vec![SanType::DnsName("localhost".try_into().unwrap())]);
+    let mut server_sans = vec![SanType::DnsName("localhost".try_into().unwrap())];
+    server_sans.extend(
+        healer_uris
+            .iter()
+            .map(|u| SanType::URI((*u).try_into().unwrap())),
+    );
+    let server = leaf(server_sans);
     let client = leaf(vec![SanType::URI(
         "spiffe://heals.dev/patient/inventory".try_into().unwrap(),
     )]);
@@ -202,4 +214,87 @@ async fn a_server_without_ml_kem_1024_is_refused() {
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_ne!(probe.status().state, "ready");
+}
+
+/// Polls the probe for `ready`, for up to `wait`.
+async fn becomes_ready(probe: &Probe, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < until {
+        if probe.status().state == "ready" {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// The same CA and the right host name are not enough: the healer's
+/// certificate must carry its identity, and nothing is sent before that.
+#[tokio::test]
+async fn a_server_without_the_healer_identity_is_refused() {
+    for uris in [vec![], vec!["spiffe://heals.dev/patient/checkout"]] {
+        let p = pki_with(&uris);
+        let (addr, mut got) = tls_healer(&p).await;
+        let (cert, key, ca) = files(&p);
+        let mut cfg = Config::new("inventory", addr.to_string());
+        cfg.tls = Some(client_tls(cert, key, ca).unwrap().server_name("localhost"));
+        cfg.min_backoff = Duration::from_millis(20);
+        let probe = Probe::new(cfg).unwrap();
+        probe.start();
+        assert!(
+            !becomes_ready(&probe, Duration::from_millis(600)).await,
+            "{uris:?}"
+        );
+        assert!(
+            got.try_recv().is_err(),
+            "{uris:?}: a message reached the server"
+        );
+        probe.stop();
+    }
+}
+
+#[tokio::test]
+async fn another_healer_identity_can_be_required() {
+    let p = pki_with(&["spiffe://example.org/healer"]);
+    let (addr, _got) = tls_healer(&p).await;
+    let (cert, key, ca) = files(&p);
+
+    let mut cfg = Config::new("inventory", addr.to_string());
+    cfg.tls = Some(
+        client_tls(&cert, &key, &ca)
+            .unwrap()
+            .server_name("localhost"),
+    );
+    cfg.min_backoff = Duration::from_millis(20);
+    let default_id = Probe::new(cfg).unwrap();
+    default_id.start();
+    assert!(!becomes_ready(&default_id, Duration::from_millis(400)).await);
+    default_id.stop();
+
+    let mut cfg = Config::new("inventory", addr.to_string());
+    cfg.tls = Some(
+        heals::client_tls_for(&cert, &key, &ca, "spiffe://example.org/healer")
+            .unwrap()
+            .server_name("localhost"),
+    );
+    let named = Probe::new(cfg).unwrap();
+    named.start();
+    assert!(becomes_ready(&named, Duration::from_secs(4)).await);
+}
+
+#[tokio::test]
+async fn the_host_name_is_still_checked() {
+    let p = pki();
+    let (addr, _got) = tls_healer(&p).await;
+    let (cert, key, ca) = files(&p);
+    let mut cfg = Config::new("inventory", addr.to_string());
+    cfg.tls = Some(
+        client_tls(cert, key, ca)
+            .unwrap()
+            .server_name("elsewhere.example"),
+    );
+    cfg.min_backoff = Duration::from_millis(20);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    assert!(!becomes_ready(&probe, Duration::from_millis(600)).await);
 }

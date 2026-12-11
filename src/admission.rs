@@ -73,8 +73,15 @@ pub const ED25519: &str = "ed25519";
 /// CNSA-approved only; Ed25519 must be allowed explicitly.
 pub const DEFAULT_ALLOWED: [&str; 2] = [ML_DSA_87, ECDSA_P384];
 
-/// How long after `expires_at` a step is still accepted.
+/// How far clocks may disagree: a step is still accepted this long after
+/// `expires_at`, and may be issued this far in the future.
 pub const SKEW: Duration = Duration::from_secs(30);
+
+/// The longest a step may be valid, from `issued_at` to `expires_at`. With
+/// [`Context::store_started_at`] it keeps every admissible step inside the
+/// life of the probe's in-memory nonce store, so a restart can't readmit a
+/// step that already ran.
+pub const MAX_LIFETIME: Duration = Duration::from_secs(300);
 
 /// A pinned healer key: its algorithm and raw public key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +97,11 @@ pub struct Context<'a> {
     pub allowed_algorithms: Option<&'a [String]>,
     pub patient: &'a str,
     pub now: SystemTime,
+    /// When the probe's nonce store was created. A step issued before it is
+    /// expired: the store can't know whether it already ran. No skew applies,
+    /// so a restart soon after a step was issued can't readmit it. Every
+    /// probe sets it; `None` sets no bound.
+    pub store_started_at: Option<SystemTime>,
     pub seen_nonce: &'a dyn Fn(&[u8]) -> bool,
     pub registered: &'a dyn Fn(&str) -> bool,
     pub kill_switch: bool,
@@ -107,7 +119,7 @@ pub fn admit(env: &SignedEnvelope, ctx: Context<'_>) -> Result<TreatmentStep, Re
     };
     let reason = if step.patient != ctx.patient {
         Some(Reason::PatientMismatch)
-    } else if !fresh(&step, ctx.now) {
+    } else if !fresh(&step, ctx.now, ctx.store_started_at) {
         Some(Reason::Expired)
     } else if (ctx.seen_nonce)(&step.nonce) {
         Some(Reason::Replay)
@@ -201,14 +213,15 @@ fn verify_ed25519(public: &[u8], payload: &[u8], sig: &[u8]) -> bool {
         .is_ok_and(|vk| vk.verify_strict(payload, &sig).is_ok())
 }
 
-fn fresh(step: &TreatmentStep, now: SystemTime) -> bool {
-    let Some(ts) = &step.expires_at else {
-        return false;
-    };
-    let Ok(expires) = SystemTime::try_from(*ts) else {
+fn fresh(step: &TreatmentStep, now: SystemTime, store_started: Option<SystemTime>) -> bool {
+    let time = |ts: &Option<prost_types::Timestamp>| ts.and_then(|t| SystemTime::try_from(t).ok());
+    let (Some(issued), Some(expires)) = (time(&step.issued_at), time(&step.expires_at)) else {
         return false;
     };
     now <= expires + SKEW
+        && issued <= now + SKEW
+        && expires.duration_since(issued).unwrap_or_default() <= MAX_LIFETIME
+        && store_started.is_none_or(|started| issued >= started)
 }
 
 /// When a step's nonce may be forgotten: its expiry plus the skew.

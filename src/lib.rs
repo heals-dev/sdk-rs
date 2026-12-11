@@ -27,7 +27,7 @@ pub use error::Error;
 pub use link::{MAX_TREATMENTS, PROTOCOL_VERSION, Status};
 pub use remedy::{BlastRadius, BoxError, Domain, Params, Remedy, Reversibility, Undo, undo};
 pub use signal::{Severity, Signal};
-pub use tls::{Tls, client_tls, provider as tls_provider};
+pub use tls::{HEALER_ID, Tls, client_tls, client_tls_for, provider as tls_provider};
 
 /// Version of this SDK, sent in Hello.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

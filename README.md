@@ -37,7 +37,10 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   acknowledges them, and sent again after a reconnect (protocol 1.2).
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
-  Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew),
+  Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew; a step issued more than 30 s in the
+  future, valid for more than 300 s, or issued before the probe last started
+  is expired too, so a captured step can't be replayed after a restart or a
+  stop/start),
   not replayed, a registered remedy, the kill switch off
   (`probe.set_kill_switch`), within the rate limit (6 a minute), and the
   remedy's own `validate`. A remedy runs in its own task with a deadline
@@ -58,6 +61,11 @@ only, the client certificate naming the patient
 exchange is ML-KEM-1024 only (CNSA 2.0): the healer accepts pure ML-KEM-1024,
 and a server that offers no ML-KEM-1024 group gets no connection. The probe
 never falls back to classical key exchange.
+
+The healer's identity is checked too: its certificate must carry the URI SAN
+`spiffe://heals.dev/healer` (`heals::HEALER_ID`; `client_tls_for` names
+another), on top of the CA chain and the host name, so no other certificate
+from the same CA can pose as the healer. Nothing is sent before that check.
 
 ## Example
 
