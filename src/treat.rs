@@ -178,7 +178,11 @@ fn fail(res: &mut TreatmentResult, detail: String) {
     res.detail = detail.chars().take(200).collect();
 }
 
-fn rejected(env: &SignedEnvelope, step: Option<TreatmentStep>, reason: Reason) -> TreatmentResult {
+pub(crate) fn rejected(
+    env: &SignedEnvelope,
+    step: Option<TreatmentStep>,
+    reason: Reason,
+) -> TreatmentResult {
     let step =
         step.unwrap_or_else(|| TreatmentStep::decode(env.payload.as_slice()).unwrap_or_default());
     TreatmentResult {

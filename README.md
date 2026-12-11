@@ -30,7 +30,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
 # mod cache { pub fn flush() -> bool { true } pub fn restore(_: heals::Undo) {} }
 ```
 
-- **Dials out.** The service opens no port.
+- **Dials out.** The service opens no port. Without TLS the probe connects
+  only to a healer on loopback (127.0.0.0/8, `::1`, `localhost`);
+  `Probe::new` refuses any other address.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect (protocol 1.2).
 - **Treatments are checked here first**, in the order every heals probe uses:
@@ -41,6 +43,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   remedy's own `validate`. A remedy runs in its own task with a deadline
   (10 s): a panic or an overrun is reported as a failure, never a crash of
   your service. Undo data stays here, behind a single-use reference.
+  Steps run one at a time; at most 4 (`MAX_TREATMENTS`) are in flight, and a
+  step past that is refused (`rate_limited`) without running.
 - **Params arrive as JSON:** a `serde_json` object; numbers are `f64`.
   Remedies are async; do blocking work with `tokio::task::spawn_blocking`.
 

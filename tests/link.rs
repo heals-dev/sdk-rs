@@ -346,3 +346,68 @@ async fn without_pinned_keys_nothing_runs() {
     assert_eq!(count.load(Ordering::SeqCst), 0);
     h.stop().await;
 }
+
+async fn send_steps(h: &common::Running, key: &HealerKey, remedy: &str, n: usize) {
+    for _ in 0..n {
+        h.send(healer_message::Body::Treatment(pb::TreatmentRequest {
+            envelope: Some(Step::apply(remedy).sign(&key.sk)),
+        }))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn treatments_past_the_bound_are_refused_without_running() {
+    let (mut h, _probe, key, _count) = treated_probe(|c| {
+        c.remedy_timeout = Duration::from_secs(2);
+        c.max_treatments_per_minute = 100;
+    })
+    .await;
+    send_steps(&h, &key, "hang", 10).await;
+    // The 6 past the bound are answered at once; the 4 running hang.
+    for _ in 0..(10 - heals::MAX_TREATMENTS) {
+        let r = tokio::time::timeout(Duration::from_millis(1500), h.next(is_result))
+            .await
+            .expect("refusals come at once");
+        let r = result(r);
+        assert_eq!(r.outcome, Outcome::Rejected as i32, "{r:?}");
+        assert_eq!(r.reject_reason, RejectReason::RateLimited as i32);
+        assert_eq!(r.treatment_id, "t-1", "the refusal names the step");
+    }
+    // Then the 4 that ran reach their deadline.
+    for _ in 0..heals::MAX_TREATMENTS {
+        let r = result(h.next(is_result).await);
+        assert_eq!(r.outcome, Outcome::Failed as i32, "{r:?}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn steps_that_outlive_the_session_free_their_slots() {
+    let (h, probe, key, count) = treated_probe(|c| {
+        c.remedy_timeout = Duration::from_millis(200);
+        c.max_treatments_per_minute = 100;
+    })
+    .await;
+    let addr = h.addr;
+    send_steps(&h, &key, "hang", heals::MAX_TREATMENTS).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop().await;
+    // Steps run one at a time, so the 4 hung ones end after 4 deadlines,
+    // with no session to report to.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let mut h = start(Some(addr), Acks::All).await;
+    ready(&probe).await;
+    send_steps(&h, &key, "flush_cache", heals::MAX_TREATMENTS).await;
+    for _ in 0..heals::MAX_TREATMENTS {
+        let r = result(h.next(is_result).await);
+        assert_eq!(
+            r.outcome,
+            Outcome::Applied as i32,
+            "a slot stayed taken: {r:?}"
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), heals::MAX_TREATMENTS as i64);
+    h.stop().await;
+}

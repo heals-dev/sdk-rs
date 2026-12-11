@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use error::Error;
-pub use link::{PROTOCOL_VERSION, Status};
+pub use link::{MAX_TREATMENTS, PROTOCOL_VERSION, Status};
 pub use remedy::{BlastRadius, BoxError, Domain, Params, Remedy, Reversibility, Undo, undo};
 pub use signal::{Severity, Signal};
 pub use tls::{Tls, client_tls, provider as tls_provider};
@@ -39,8 +39,8 @@ pub struct Config {
     pub patient: String,
     /// `host:port` of the healer.
     pub healer: String,
-    /// Mutual TLS ([`client_tls`]); `None` is plaintext, which the healer
-    /// accepts only on loopback.
+    /// Mutual TLS ([`client_tls`]); `None` is plaintext, allowed only to a
+    /// healer on loopback (127.0.0.0/8, `::1`, `localhost`).
     pub tls: Option<Tls>,
     /// Public key files of the healer to pin; without them no treatment runs.
     pub healer_keys: Vec<PathBuf>,
@@ -99,6 +99,9 @@ impl Probe {
     pub fn new(cfg: Config) -> Result<Probe, Error> {
         if cfg.patient.is_empty() || cfg.healer.is_empty() {
             return Err(Error::Config("patient and healer are required".into()));
+        }
+        if cfg.tls.is_none() {
+            link::check_plaintext(&cfg.healer).map_err(Error::Config)?;
         }
         let keys = if cfg.healer_keys.is_empty() {
             HashMap::new()

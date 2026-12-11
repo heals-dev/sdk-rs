@@ -26,6 +26,29 @@ use crate::treat::Executor;
 /// The probe protocol version this link speaks.
 pub const PROTOCOL_VERSION: &str = "1.2";
 
+/// How many treatment steps may run at once. A request past it is answered
+/// REJECTED (rate_limited) without starting any work, so a healer can't make
+/// the service start unbounded work.
+pub const MAX_TREATMENTS: usize = 4;
+
+/// Refuses a plaintext link (no TLS) to a healer that is not on loopback:
+/// 127.0.0.0/8, `::1` or `localhost`.
+pub(crate) fn check_plaintext(addr: &str) -> Result<(), String> {
+    let host = host_of(addr);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        Ok(())
+    } else {
+        Err(format!(
+            "plaintext is allowed only to a loopback healer, not {addr:?}: use TLS"
+        ))
+    }
+}
+
 pub(crate) struct LinkConfig {
     pub addr: String,
     pub patient: String,
@@ -57,6 +80,8 @@ pub(crate) struct Link {
     cfg: LinkConfig,
     exec: Arc<Executor>,
     st: Mutex<State>,
+    /// One permit for each treatment step running ([`MAX_TREATMENTS`]).
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct State {
@@ -87,6 +112,7 @@ impl Link {
         Link {
             cfg,
             exec,
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_TREATMENTS)),
             st: Mutex::new(State {
                 buf: VecDeque::new(),
                 dropped: 0,
@@ -155,6 +181,7 @@ impl Link {
 
     async fn channel(&self) -> Result<Channel, String> {
         let Some(tls) = &self.cfg.tls else {
+            check_plaintext(&self.cfg.addr)?;
             let ep = Endpoint::from_shared(format!("http://{}", self.cfg.addr))
                 .map_err(|e| e.to_string())?;
             return ep.connect().await.map_err(|e| e.to_string());
@@ -259,11 +286,22 @@ impl Link {
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => self.ack(&a),
                         healer_message::Body::Treatment(req) => {
-                            let (exec, patient, rtx) = (self.exec.clone(), self.cfg.patient.clone(), results_tx.clone());
                             let env = req.envelope.unwrap_or_default();
+                            let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+                                tracing::warn!(patient = %self.cfg.patient, max = MAX_TREATMENTS, "heals: treatment refused: too many in flight");
+                                let busy = crate::treat::rejected(&env, None, crate::admission::Reason::RateLimited);
+                                if tx.send(msg(probe_message::Body::TreatmentResult(busy))).await.is_err() {
+                                    return Down::Lost("stream closed".into());
+                                }
+                                continue;
+                            };
+                            let (exec, patient, rtx) = (self.exec.clone(), self.cfg.patient.clone(), results_tx.clone());
+                            // When the session ends its receiver is dropped, so
+                            // this send fails at once instead of waiting.
                             tokio::spawn(async move {
                                 let res = exec.handle(&patient, &env).await;
                                 let _ = rtx.send(res).await;
+                                drop(permit);
                             });
                         }
                         _ => {}

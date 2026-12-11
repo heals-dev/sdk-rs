@@ -21,8 +21,33 @@ fn config_needs_a_patient_and_a_healer() {
 }
 
 #[test]
+fn plaintext_only_to_a_loopback_healer() {
+    for ok in [
+        "127.0.0.1:7443",
+        "127.9.9.9:1",
+        "[::1]:7443",
+        "localhost:7443",
+    ] {
+        assert!(Probe::new(Config::new("p", ok)).is_ok(), "{ok}");
+    }
+    for bad in [
+        "healer.internal:7443",
+        "10.0.0.5:7443",
+        "[2001:db8::1]:7443",
+        "0.0.0.0:7443",
+        "localhost.evil.example:1",
+    ] {
+        match Probe::new(Config::new("p", bad)) {
+            Err(Error::Config(m)) => assert!(m.contains("loopback"), "{bad}: {m}"),
+            Err(other) => panic!("{bad}: {other:?}"),
+            Ok(_) => panic!("{bad} allowed in plaintext"),
+        }
+    }
+}
+
+#[test]
 fn healer_keys_must_be_readable_and_valid() {
-    let mut c = Config::new("p", "x:1");
+    let mut c = Config::new("p", "127.0.0.1:1");
     c.healer_keys = vec!["/nonexistent.pub.json".into()];
     assert!(matches!(Probe::new(c.clone()), Err(Error::Keys(_))));
 
