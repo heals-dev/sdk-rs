@@ -1,5 +1,11 @@
 //! Admits and runs signed treatment steps from the healer, one at a time.
 //!
+//! A remedy's `validate` runs like the remedy, on a thread of its own within
+//! the same deadline: one that hangs or panics refuses only that step
+//! (`invalid_params`). Being sync, a hung `validate` keeps its blocking
+//! thread until it returns, but no longer holds the executor. An undo is
+//! used up when its rollback starts, whatever the outcome.
+//!
 //! Undo values are bounded: at most [`MAX_UNDO`] are kept, each for at most
 //! [`UNDO_TTL`]. Past either bound the oldest is forgotten, and a rollback of
 //! a forgotten ref is refused (`invalid_params`, as for any unknown undo_ref).
@@ -125,13 +131,12 @@ impl Executor {
             let registered = |r: &str| self.remedies.contains_key(r);
             let within = |_: &TreatmentStep| st.recent.len() < self.per_minute;
             let mut validate = |s: &TreatmentStep| -> Result<(), String> {
-                let remedy = &self.remedies[&s.remedy];
                 match Action::try_from(s.action) {
+                    // The remedy's own validate runs after admission (it is
+                    // the last check), with a deadline: see `validated`.
                     Ok(Action::Apply) => {
-                        let p = crate::json::from_struct(s.params.as_ref());
-                        let result = remedy.validate.as_ref().map_or(Ok(()), |v| v(&p));
-                        params = Some(p);
-                        result
+                        params = Some(crate::json::from_struct(s.params.as_ref()));
+                        Ok(())
                     }
                     Ok(Action::Rollback) => match st.undo.get(&s.undo_ref) {
                         Some(k) if k.remedy == s.remedy => Ok(()),
@@ -164,6 +169,15 @@ impl Executor {
                 return rejected(env, refusal.step.map(|s| *s), refusal.reason);
             }
         };
+        if let (Ok(Action::Apply), Some(check), Some(p)) = (
+            Action::try_from(step.action),
+            self.remedies[&step.remedy].validate.clone(),
+            params.as_ref(),
+        ) && let Err(e) = validated(self.timeout, check, p.clone()).await
+        {
+            tracing::warn!(reason = Reason::InvalidParams.as_str(), patient = %self.patient, error = %e, "heals: treatment refused");
+            return rejected(env, Some(step), Reason::InvalidParams);
+        }
         guard
             .nonces
             .insert(hex::encode(&step.nonce), admission::nonce_expiry(&step));
@@ -192,16 +206,17 @@ impl Executor {
         };
         if Action::try_from(s.action) == Ok(Action::Rollback) {
             res.undo_ref = s.undo_ref.clone();
-            let undo = st.undo[&s.undo_ref].undo.clone();
             let outcome = match &remedy.rollback {
-                Some(rb) => guarded(self.timeout, rb(undo)).await,
+                // Used up as the rollback starts, whatever its outcome: one
+                // that fails or overruns can't run a second time.
+                Some(rb) => match st.undo.remove(&s.undo_ref) {
+                    Some(kept) => guarded(self.timeout, rb(kept.undo)).await,
+                    None => Err("unknown undo_ref".to_string()),
+                },
                 None => Err("forward_only".to_string()),
             };
             match outcome {
-                Ok(()) => {
-                    res.outcome = Outcome::RolledBack as i32;
-                    st.undo.remove(&s.undo_ref);
-                }
+                Ok(()) => res.outcome = Outcome::RolledBack as i32,
                 Err(e) => fail(&mut res, e),
             }
         } else {
@@ -237,6 +252,22 @@ async fn guarded<T: Send + 'static>(
             task.abort();
             Err("deadline exceeded".into())
         }
+    }
+}
+
+/// Runs a remedy's sync `validate` on a blocking thread with a deadline: a
+/// panic, an overrun or an error refuses the step, never a crash or a hang.
+async fn validated(
+    timeout: Duration,
+    check: crate::remedy::ValidateFn,
+    params: Params,
+) -> Result<(), String> {
+    let task = tokio::task::spawn_blocking(move || check(&params));
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join)) if join.is_panic() => Err("validate panicked".into()),
+        Ok(Err(join)) => Err(join.to_string()),
+        Err(_) => Err("validate deadline exceeded".into()),
     }
 }
 
@@ -301,6 +332,37 @@ mod tests {
             remedy: "bump".into(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn an_undo_is_used_up_when_its_rollback_starts() {
+        let stuck = Remedy::new("stuck", "d")
+            .apply(|_p| async { Ok(undo(1_u8)) })
+            .rollback(|_u| async { Err("stuck".into()) });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("stuck".to_string(), stuck)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut st = State::default();
+        let step = TreatmentStep {
+            remedy: "stuck".into(),
+            ..apply()
+        };
+        let applied = exec.run(&mut st, &step, Params::default()).await;
+        let rollback = TreatmentStep {
+            action: Action::Rollback as i32,
+            undo_ref: applied.undo_ref.clone(),
+            ..step
+        };
+        let failed = exec.run(&mut st, &rollback, Params::default()).await;
+        assert_eq!(failed.outcome, Outcome::Failed as i32);
+        // Gone, so validation refuses a second rollback (invalid_params).
+        assert!(!st.undo.contains_key(&applied.undo_ref));
     }
 
     #[tokio::test]

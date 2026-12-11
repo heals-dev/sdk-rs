@@ -588,3 +588,53 @@ async fn the_kill_switch_is_read_again_before_the_remedy_runs() {
     assert_eq!(ran.load(Ordering::SeqCst), 0);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_validate_that_hangs_or_panics_refuses_only_that_step() {
+    let mut h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_millis(200);
+    let probe = Probe::new(cfg).unwrap();
+    probe
+        .remedy(
+            Remedy::new("picky", "Its validate hangs or panics when asked to.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .validate(|p| {
+                    if p.get("hang").is_some() {
+                        // Long past the deadline, but it ends: the test
+                        // runtime waits for blocking threads when it stops.
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                    if p.get("panic").is_some() {
+                        panic!("validate blew up");
+                    }
+                    Ok(())
+                })
+                .apply(|_| async { Ok(undo(())) }),
+        )
+        .unwrap();
+    probe.start();
+    ready(&probe).await;
+    let with = |params: serde_json::Value| {
+        let mut s = Step::apply("picky");
+        s.params = params;
+        s.sign(&key.sk)
+    };
+
+    let started = std::time::Instant::now();
+    let hung = treat(&mut h, with(serde_json::json!({"hang": true}))).await;
+    assert_eq!(hung.reject_reason, RejectReason::InvalidParams as i32);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "waited for the hung validate"
+    );
+
+    let panicked = treat(&mut h, with(serde_json::json!({"panic": true}))).await;
+    assert_eq!(panicked.reject_reason, RejectReason::InvalidParams as i32);
+
+    let fine = treat(&mut h, with(serde_json::json!({}))).await;
+    assert_eq!(fine.outcome, Outcome::Applied as i32);
+    h.stop().await;
+}

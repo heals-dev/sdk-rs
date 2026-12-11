@@ -54,9 +54,13 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   registered remedy, the kill switch off
   (`probe.set_kill_switch`, which never waits for a running step; it is read
   again right before the remedy runs), within the rate limit (6 a minute), and the
-  remedy's own `validate`. A remedy runs in its own task with a deadline
+  remedy's own `validate`, which runs on a thread of its own within the
+  same deadline as the remedy: one that hangs or panics refuses only that
+  step (`invalid_params`). A remedy runs in its own task with a deadline
   (10 s): a panic or an overrun is reported as a failure, never a crash of
-  your service. Undo data stays here, behind a single-use reference.
+  your service. Undo data stays here, behind a single-use reference, which
+  is used up when its rollback starts, so even a rollback that fails or
+  overruns never runs twice.
   At most 1000 undo values are kept (`MAX_UNDO`), each for at most 24 hours
   (`UNDO_TTL`); past either bound the oldest is forgotten, and a rollback of a
   forgotten reference is refused (`invalid_params`).
