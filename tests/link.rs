@@ -3,7 +3,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use common::{Acks, HealerKey, Step, healer_key, is_batch, is_hello, is_result, start};
@@ -17,6 +17,9 @@ fn config(addr: std::net::SocketAddr) -> Config {
     c.max_backoff = Duration::from_millis(300);
     c
 }
+
+/// Makes the "fussy" remedy's validate refuse.
+static FUSSY: AtomicBool = AtomicBool::new(false);
 
 /// A reversible counter remedy, a refusing one, and ones that panic or hang.
 fn remedies(probe: &Probe, count: Arc<AtomicI64>) {
@@ -46,6 +49,20 @@ fn remedies(probe: &Probe, count: Arc<AtomicI64>) {
                         Ok(())
                     }
                 }),
+        )
+        .unwrap();
+    probe
+        .remedy(
+            Remedy::new("fussy", "Refuses its params while FUSSY is set.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .validate(|_| {
+                    if FUSSY.load(Ordering::SeqCst) {
+                        Err("not now".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .apply(|_| async { Ok(undo(())) }),
         )
         .unwrap();
     probe
@@ -116,7 +133,7 @@ async fn hello_carries_remedies_and_batches_are_acknowledged() {
     assert_eq!(hello.probe_kind, "sdk-rs");
     assert_eq!(hello.protocol_version, "1.3");
     let names: Vec<_> = hello.remedies.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["explode", "flush_cache", "hang"]);
+    assert_eq!(names, ["explode", "flush_cache", "fussy", "hang"]);
     ready(&probe).await;
 
     probe
@@ -259,6 +276,39 @@ async fn a_signed_step_runs_and_its_undo_ref_rolls_it_back_once() {
     assert_eq!(count.load(Ordering::SeqCst), 0);
     let again = treat(&mut h, undo(&key)).await;
     assert_eq!(again.reject_reason, RejectReason::InvalidParams as i32);
+    h.stop().await;
+}
+
+/// A step refused past the session check spends its nonce: sent again in the
+/// same session once the refusal no longer holds, it is a replay and doesn't
+/// run. One refused at the session check keeps it.
+#[tokio::test]
+async fn a_refused_step_spends_its_nonce() {
+    let (mut h, probe, key, count) = treated_probe(|_| {}).await;
+    let replay = |r: pb::TreatmentResult| assert_eq!(r.reject_reason, RejectReason::Replay as i32);
+
+    let killed = Step::apply("flush_cache").sign(&key.sk);
+    probe.set_kill_switch(true);
+    let r = treat(&mut h, killed.clone()).await;
+    assert_eq!(r.reject_reason, RejectReason::KillSwitch as i32);
+    probe.set_kill_switch(false);
+    replay(treat(&mut h, killed).await);
+
+    // Refused by the remedy's own validate, which runs after admission.
+    FUSSY.store(true, Ordering::SeqCst);
+    let fussy = Step::apply("fussy").sign(&key.sk);
+    let r = treat(&mut h, fussy.clone()).await;
+    assert_eq!(r.reject_reason, RejectReason::InvalidParams as i32);
+    FUSSY.store(false, Ordering::SeqCst);
+    replay(treat(&mut h, fussy).await);
+
+    let mut elsewhere = Step::apply("flush_cache");
+    elsewhere.session = Some("another-session".into());
+    replay(treat(&mut h, elsewhere.sign(&key.sk)).await);
+    elsewhere.session = None;
+    let r = treat(&mut h, elsewhere.sign(&key.sk)).await;
+    assert_eq!(r.outcome, Outcome::Applied as i32);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
     h.stop().await;
 }
 

@@ -38,6 +38,7 @@ struct VCase {
     envelope_b64: String,
     expect: String,
     signature_valid: bool,
+    spends_nonce: bool,
     context: VContext,
 }
 #[derive(Deserialize)]
@@ -155,6 +156,12 @@ fn admission_order() {
                 within_limits: &within,
                 validate: &mut validate,
             },
+        );
+        assert_eq!(
+            admission::spends_nonce(&got),
+            c.spends_nonce,
+            "{}: spends nonce",
+            c.name
         );
         let got = match got {
             Ok(_) => "ok",

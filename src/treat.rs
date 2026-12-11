@@ -172,6 +172,20 @@ impl Executor {
                 },
             )
         };
+        // A step refused past the session check spends its nonce as well:
+        // sent again later in the session, it is a replay, not a second
+        // chance. An admitted one spends it before the remedy's own validate.
+        let decoded = match &admitted {
+            Ok(s) => Some(s),
+            Err(r) => r.step.as_deref(),
+        };
+        if admission::spends_nonce(&admitted)
+            && let Some(s) = decoded
+        {
+            guard
+                .nonces
+                .insert(hex::encode(&s.nonce), admission::nonce_expiry(s));
+        }
         let step = match admitted {
             Ok(step) => step,
             Err(refusal) => {
@@ -188,9 +202,6 @@ impl Executor {
             tracing::warn!(reason = Reason::InvalidParams.as_str(), patient = %self.patient, error = %crate::logged(&e), "heals: treatment refused");
             return rejected(env, Some(step), Reason::InvalidParams);
         }
-        guard
-            .nonces
-            .insert(hex::encode(&step.nonce), admission::nonce_expiry(&step));
         guard.recent.push(now);
         // Validation may have taken a while: the switch is read again right
         // before the remedy (or rollback) runs.

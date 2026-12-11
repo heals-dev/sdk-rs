@@ -43,6 +43,20 @@ impl Reason {
         }
     }
 
+    /// Whether a step refused for this reason uses up its nonce, so the same
+    /// envelope is a replay from then on: every refusal past the signature,
+    /// patient, expiry and session checks. An admitted step always does (see
+    /// [`spends_nonce`]).
+    pub fn spends_nonce(self) -> bool {
+        matches!(
+            self,
+            Reason::UnknownRemedy
+                | Reason::KillSwitch
+                | Reason::RateLimited
+                | Reason::InvalidParams
+        )
+    }
+
     /// The protocol enum.
     pub fn wire(self) -> RejectReason {
         match self {
@@ -63,6 +77,17 @@ impl Reason {
 pub struct Refusal {
     pub reason: Reason,
     pub step: Option<Box<TreatmentStep>>,
+}
+
+/// Whether [`admit`]'s outcome uses up the step's nonce: an admitted step, or
+/// one refused past the session check. A step refused for a passing reason
+/// (the kill switch, a rate limit, its params) can't be sent again and run
+/// later in the session.
+pub fn spends_nonce(outcome: &Result<TreatmentStep, Refusal>) -> bool {
+    match outcome {
+        Ok(_) => true,
+        Err(r) => r.step.is_some() && r.reason.spends_nonce(),
+    }
 }
 
 /// Algorithm names on the wire.
