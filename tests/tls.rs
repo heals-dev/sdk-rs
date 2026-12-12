@@ -437,3 +437,81 @@ async fn a_stale_foreign_or_missing_crl_refuses_the_healer() {
         .is_err()
     );
 }
+
+/// The intermediate CA's serial number in [`pki_with_intermediate`].
+const INTERMEDIATE_SERIAL: u64 = 9;
+
+/// A root CA (pinned), an intermediate CA under it that issues the healer's
+/// certificate (the healer presents both), and a probe's certificate; with
+/// the root's issuer, for its CRLs. `p.issuer` is the intermediate.
+fn pki_with_intermediate() -> (Pki, Issuer<'static, KeyPair>) {
+    let mut p = pki();
+    let root = p.issuer;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.serial_number = Some(INTERMEDIATE_SERIAL.into());
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "heals intermediate");
+    let intermediate = params.signed_by(&key, &root).unwrap();
+    let issuer = Issuer::new(params, key);
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.subject_alt_names = vec![
+        SanType::DnsName("localhost".try_into().unwrap()),
+        SanType::URI(heals::HEALER_ID.try_into().unwrap()),
+    ];
+    leaf.serial_number = Some(HEALER_SERIAL.into());
+    let leaf = leaf.signed_by(&leaf_key, &issuer).unwrap();
+    p.server = (
+        format!("{}{}", leaf.pem(), intermediate.pem()),
+        leaf_key.serialize_pem(),
+    );
+    p.issuer = issuer;
+    (p, root)
+}
+
+/// With an intermediate CA, the CRL file may hold the root's CRL too: an
+/// intermediate the root has revoked is refused, though the intermediate's
+/// own CRL doesn't list the healer. Without the root's CRL the intermediate
+/// is not checked, and the healer is still checked against its issuer's.
+#[tokio::test]
+async fn a_revoked_intermediate_ca_is_refused() {
+    let (p, root) = pki_with_intermediate();
+    let file = p.dir.path().join("healer.crl");
+    let both = |revoked: u64| {
+        format!(
+            "{}{}",
+            crl(&p.issuer, 0, 2099).pem().unwrap(),
+            crl(&root, revoked, 2099).pem().unwrap()
+        )
+    };
+    std::fs::write(&file, both(0)).unwrap();
+    assert!(connects_with_crl(&p, &file).await, "nothing revoked");
+    std::fs::write(&file, crl(&p.issuer, 0, 2099).pem().unwrap()).unwrap();
+    assert!(
+        connects_with_crl(&p, &file).await,
+        "the intermediate's CRL alone"
+    );
+    std::fs::write(&file, both(INTERMEDIATE_SERIAL)).unwrap();
+    assert!(
+        !connects_with_crl(&p, &file).await,
+        "an intermediate the root revoked"
+    );
+    std::fs::write(&file, crl(&root, 0, 2099).pem().unwrap()).unwrap();
+    assert!(
+        !connects_with_crl(&p, &file).await,
+        "no CRL from the healer's issuer"
+    );
+    std::fs::write(
+        &file,
+        format!(
+            "{}{}",
+            crl(&p.issuer, HEALER_SERIAL, 2099).pem().unwrap(),
+            crl(&root, 0, 2099).pem().unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(!connects_with_crl(&p, &file).await, "a revoked healer");
+}

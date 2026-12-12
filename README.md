@@ -38,7 +38,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   may be at most 64 KiB (`MAX_RECV_BYTES`; a signed step is about 10 KiB),
   so one unverified message can't make the service allocate much. More than
   1000 messages from the healer in a minute (`MAX_HEALER_MESSAGES_PER_MINUTE`,
-  counted across sessions, so ending a session doesn't start a new count)
+  counted across sessions, so ending a session doesn't start a new count;
+  the first ack after each send of a batch answers the probe's own send and
+  isn't counted)
   end the session, and the probe waits the longest backoff before it
   reconnects; a step refused before its signature is checked is labelled
   from its id and index alone, its params never decoded. A message to the healer that
@@ -126,7 +128,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   roll it back, or, when its result never reached the healer, it is rolled
   back here as it lands. It may overlap with the next step, so make such
   work check for cancellation itself. A remedy that can't be undone is
-  aborted at its deadline instead. Undo data stays here, behind a single-use reference, which
+  aborted at its deadline instead; what it did before (or handed to
+  `spawn_blocking`) may stay, so it counts as a change too, and no older
+  step is rolled back here over it. Undo data stays here, behind a single-use reference, which
   is used up when its rollback starts, so even a rollback that fails or
   overruns never runs twice.
   At most 1000 undo values are kept (`MAX_UNDO`), each for at most 24 hours
@@ -197,7 +201,10 @@ whatever is in flight (`session_grace`), and reconnects at once with a full
 handshake, so a healer certificate revoked or expired while a session is
 open stops being trusted within the hour, however long the peer keeps the
 session up. A CRL that can't be read, is from another CA, or is past its
-next update refuses the connection (keep it refreshed before then).
+next update refuses the connection (keep it refreshed before then). The
+file may hold more CRLs (PEM blocks): each intermediate CA in the healer's
+chain whose issuer has a CRL there is checked against it, so an
+intermediate revoked by the CA above it is refused.
 
 ## Example
 

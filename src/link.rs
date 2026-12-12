@@ -370,6 +370,9 @@ struct Pending {
     signals: usize,
     dropped: u64,
     sends: u32,
+    /// Sent and not yet answered: the first ack after a send answers it and
+    /// is not counted as the healer's message (see [`Link::ack`]).
+    asked: bool,
 }
 
 impl Pending {
@@ -930,13 +933,17 @@ impl Link {
                 // Before the silence check: messages that came while the
                 // loop sent are read first, so a long send isn't silence.
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
+                    Ok(Some(pb::HealerMessage { body: Some(healer_message::Body::BatchAck(a)) })) => {
+                        let (released, answered) = self.ack(&a);
+                        if !answered && !self.inbound_counted() {
+                            return Down::Flooded;
+                        }
+                        if released {
+                            due.extend(self.retries());
+                        }
+                    }
                     Ok(Some(_)) if !self.inbound_counted() => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
-                        healer_message::Body::BatchAck(a) => {
-                            if self.ack(&a) {
-                                due.extend(self.retries());
-                            }
-                        }
                         healer_message::Body::Heartbeat(_) => unconfirmed.answered(),
                         healer_message::Body::Treatment(req) => {
                             let env = req.envelope.unwrap_or_default();
@@ -1108,6 +1115,7 @@ impl Link {
                 signals: batch.signals.len(),
                 dropped: batch.dropped,
                 sends: 1,
+                asked: true,
             },
         );
         let mut given_up = None;
@@ -1135,25 +1143,29 @@ impl Link {
         tracing::warn!(patient = %self.cfg.patient, batch = g.batch, sends = g.sends, signals = g.signals, "{what}");
     }
 
-    /// Takes a BatchAck. True when it released the batches held behind the
-    /// oldest after a reconnect: they are then in `resend`, for the caller
-    /// to send.
-    fn ack(&self, a: &pb::BatchAck) -> bool {
+    /// Takes a BatchAck: whether it released the batches held behind the
+    /// oldest after a reconnect (they are then in `resend`, for the caller
+    /// to send), and whether it answers a send of a pending batch, the first
+    /// ack since that send. The probe's sends bound how many of those come,
+    /// so they are not counted as the healer's messages: a flood of signals
+    /// must not end an honest healer's session.
+    fn ack(&self, a: &pb::BatchAck) -> (bool, bool) {
         let mut st = self.lock();
-        if !st.pending.contains_key(&a.batch_id) {
-            return false;
-        }
+        let Some(p) = st.pending.get_mut(&a.batch_id) else {
+            return (false, false);
+        };
+        let answered = std::mem::take(&mut p.asked);
         if a.retry {
             st.resend.insert(a.batch_id);
-            false
+            (false, answered)
         } else {
             st.pending.remove(&a.batch_id);
             st.resend.remove(&a.batch_id);
             if st.awaiting == Some(a.batch_id) {
                 release(&mut st);
-                return true;
+                return (true, answered);
             }
-            false
+            (false, answered)
         }
     }
 
@@ -1276,6 +1288,7 @@ fn charge(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> bool {
     };
     if p.sends < MAX_BATCH_SENDS {
         p.sends += 1;
+        p.asked = true;
         return true;
     }
     let Some(given) = st.pending.remove(&id) else {
@@ -1919,6 +1932,32 @@ mod tests {
     /// After a reconnect only the oldest pending batch is charged a send:
     /// the ones behind a batch the healer can't take are not given up with
     /// it.
+    /// Only the first ack after each send of a pending batch answers it
+    /// (and is not counted as the healer's message); a repeat, or an ack for
+    /// a batch not pending, is.
+    #[tokio::test]
+    async fn only_the_first_ack_after_a_send_answers_it() {
+        let l = link(100);
+        l.lock().acks = true;
+        l.enqueue(signal());
+        let (tx, _rx) = mpsc::channel(64);
+        l.flush(&tx, 1).await.unwrap();
+        let retry = pb::BatchAck {
+            batch_id: 1,
+            retry: true,
+            ..Default::default()
+        };
+        assert!(l.ack(&retry).1, "the first ack after the send");
+        assert!(!l.ack(&retry).1, "a repeat");
+        l.resend_retries(&tx).await.unwrap();
+        let ack = pb::BatchAck {
+            batch_id: 1,
+            ..Default::default()
+        };
+        assert!(l.ack(&ack).1, "the first ack after the resend");
+        assert!(!l.ack(&ack).1, "an ack for a batch not pending");
+    }
+
     #[tokio::test]
     async fn a_reconnect_charges_only_the_oldest_pending_batch() {
         let l = link(100);
@@ -1967,10 +2006,13 @@ mod tests {
         }
         assert_eq!(l.lock().pending[&2].sends, 1);
         // Now it takes batch 1: the rest go, each charged.
-        assert!(l.ack(&pb::BatchAck {
-            batch_id: 1,
-            ..Default::default()
-        }));
+        assert!(
+            l.ack(&pb::BatchAck {
+                batch_id: 1,
+                ..Default::default()
+            })
+            .0
+        );
         l.resend_retries(&tx).await.unwrap();
         assert_eq!(ids(&mut rx), vec![2, 3]);
         assert_eq!(l.lock().pending[&2].sends, 2);

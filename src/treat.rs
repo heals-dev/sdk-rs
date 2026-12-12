@@ -571,7 +571,10 @@ impl Executor {
                     });
                 }
                 Err(Failure::Overran(task)) => {
-                    // Nothing to undo it with: stopped where it can be.
+                    // Nothing to undo it with: stopped where it can be. What
+                    // it did before, or handed to spawn_blocking, may stay:
+                    // a change, so no older step is rolled back here over it.
+                    st.seq += 1;
                     task.abort();
                     fail(&mut res, "deadline exceeded".into());
                 }
@@ -1083,9 +1086,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// An executor with "set" (see [`setter`]), "force" (sets 2, no rollback)
-    /// and "slow" (reads the value, waits for `gate`, then sets 3; its undo:
-    /// the value it read), with a 20 ms deadline.
+    /// An executor with "set" (see [`setter`]), "force" (sets 2, no rollback),
+    /// "stuck" (sets 4, then hangs; no rollback) and "slow" (reads the value,
+    /// waits for `gate`, then sets 3; its undo: the value it read), with a
+    /// 20 ms deadline.
     fn setter_and_late(
         gate: Arc<tokio::sync::Semaphore>,
     ) -> (Executor, Arc<std::sync::atomic::AtomicI64>) {
@@ -1100,6 +1104,20 @@ pub(crate) mod tests {
                 .apply(move |_p| {
                     let s = s.clone();
                     async move { Ok(undo(s.swap(2, Ordering::SeqCst))) }
+                }),
+        );
+        let s = state.clone();
+        remedies.insert(
+            "stuck".into(),
+            Remedy::new("stuck", "d")
+                .reversibility(crate::Reversibility::ForwardOnly)
+                .apply(move |_p| {
+                    let s = s.clone();
+                    async move {
+                        s.store(4, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        Ok(undo(0))
+                    }
                 }),
         );
         let (s, s2) = (state.clone(), state.clone());
@@ -1246,6 +1264,20 @@ pub(crate) mod tests {
         assert_eq!(b.outcome, Outcome::Applied as i32);
         exec.undelivered_all(vec![x.clone(), b]).await;
         assert_eq!(state.load(Ordering::SeqCst), 2, "B's effect was undone");
+        assert!(exec.state.lock().await.undo.contains_key(&x.undo_ref));
+    }
+
+    /// A forward-only apply that overran is aborted, but what it did before
+    /// stays: an older undelivered step is not rolled back over it.
+    #[tokio::test]
+    async fn an_undelivered_step_is_not_rolled_back_over_an_aborted_overrun() {
+        let (exec, state) = setter_and_late(Arc::new(tokio::sync::Semaphore::new(0)));
+        let x = set(&exec, 1).await;
+        let f = run_remedy(&exec, "stuck").await;
+        assert_eq!(f.outcome, Outcome::Failed as i32);
+        assert!(f.undo_ref.is_empty());
+        exec.undelivered_all(vec![x.clone(), f]).await;
+        assert_eq!(state.load(Ordering::SeqCst), 4, "X was undone over F");
         assert!(exec.state.lock().await.undo.contains_key(&x.undo_ref));
     }
 

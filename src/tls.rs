@@ -17,7 +17,9 @@
 //! [`crate::MAX_SESSION_AGE`] (one hour), after which the probe reconnects.
 //! A CRL that can't be read, isn't from the CA, or is past its next update
 //! fails the handshake: a revoked healer is never trusted for want of a
-//! fresh list.
+//! fresh list. The file may hold several CRLs (PEM blocks): an intermediate
+//! CA the healer presents is checked too, against the CRL of its issuer when
+//! the file holds one, so a revoked intermediate is refused.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -96,7 +98,9 @@ pub fn client_tls_for(
 /// in the certificate revocation list `crl` (PEM or DER), signed by the CA
 /// that issued it. The file is read at every handshake; one that can't be
 /// read, isn't signed by that CA, or is past its next update refuses the
-/// connection.
+/// connection. The file may hold more CRLs (PEM blocks): each intermediate
+/// CA in the healer's chain whose issuer has one there must not be listed in
+/// it either (an intermediate whose issuer has none there is not checked).
 pub fn client_tls_with_crl(
     cert: impl AsRef<Path>,
     key: impl AsRef<Path>,
@@ -204,18 +208,33 @@ struct Revocation {
 }
 
 impl Revocation {
-    /// The WebPKI verifier with the CRL as it is now: only the healer's own
-    /// certificate is checked (the CA is pinned), a status the CRL can't
-    /// give (one from another CA) refuses, and so does a CRL past its next
-    /// update.
-    fn verifier(&self) -> Result<Arc<WebPkiServerVerifier>, rustls::Error> {
+    /// The WebPKI verifiers with the CRLs as they are now, both of which
+    /// must accept the chain. The first checks the healer's own
+    /// certificate, and a status the CRLs can't give (none from its issuer)
+    /// refuses. The second checks the whole chain below the pinned CA, each
+    /// certificate against its issuer's CRL when the file holds one: so an
+    /// intermediate revoked by the CA above it is refused, and a deployment
+    /// that gives only the healer's issuer's CRL still connects. A CRL past
+    /// its next update refuses in both.
+    fn verifiers(&self) -> Result<[Arc<WebPkiServerVerifier>; 2], rustls::Error> {
         let crls = read_crls(&self.crl).map_err(|e| rustls::Error::General(format!("CRL: {e}")))?;
-        WebPkiServerVerifier::builder_with_provider(self.roots.clone(), self.provider.clone())
-            .with_crls(crls)
-            .only_check_end_entity_revocation()
-            .enforce_revocation_expiration()
-            .build()
-            .map_err(|e| rustls::Error::General(format!("CRL: {e}")))
+        let builder = || {
+            WebPkiServerVerifier::builder_with_provider(self.roots.clone(), self.provider.clone())
+                .with_crls(crls.clone())
+                .enforce_revocation_expiration()
+        };
+        let err =
+            |e: rustls::client::VerifierBuilderError| rustls::Error::General(format!("CRL: {e}"));
+        Ok([
+            builder()
+                .only_check_end_entity_revocation()
+                .build()
+                .map_err(err)?,
+            builder()
+                .allow_unknown_revocation_status()
+                .build()
+                .map_err(err)?,
+        ])
     }
 }
 
@@ -228,21 +247,17 @@ impl ServerCertVerifier for HealerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let fresh;
-        let webpki = match &self.revocation {
-            Some(r) => {
-                fresh = r.verifier()?;
-                &fresh
-            }
-            None => &self.webpki,
+        let verify = |v: &WebPkiServerVerifier| {
+            v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
         };
-        let verified = webpki.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )?;
+        let verified = match &self.revocation {
+            Some(r) => {
+                let [healer, chain] = r.verifiers()?;
+                verify(&healer)?;
+                verify(&chain)?
+            }
+            None => verify(&self.webpki)?,
+        };
         if uris(end_entity).contains(&self.id) {
             Ok(verified)
         } else {
