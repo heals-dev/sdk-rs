@@ -29,7 +29,9 @@
 //! dropped and counted when it is reported, so the buffer never holds one).
 //! A send to the healer that can't go out within [`SEND_TIMEOUT`] (a healer
 //! that stops granting HTTP/2 window) ends the session like a lost
-//! connection: the link reconnects with backoff.
+//! connection: the link reconnects with backoff. So does silence from the
+//! healer for [`IDLE_HEARTBEATS`] heartbeat intervals (it answers every
+//! heartbeat).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
@@ -74,6 +76,9 @@ pub const MAX_BATCH_BYTES: usize = 1 << 20;
 pub const MAX_BATCH_SENDS: u32 = 5;
 /// How long one message to the healer may wait to go out.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many heartbeat intervals may pass with nothing at all from the
+/// healer (it answers every heartbeat) before the session counts as lost.
+pub const IDLE_HEARTBEATS: u32 = 3;
 
 /// Refuses a plaintext link (no TLS) to a healer that is not on loopback: a
 /// 127.0.0.0/8 or `::1` address, or a name whose every address is one of
@@ -445,6 +450,13 @@ impl Link {
             self.cfg.flush_every,
         );
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + hb, hb);
+        // The healer answers every heartbeat: silence for IDLE_HEARTBEATS
+        // intervals means a peer that is gone (or a path that drops packets),
+        // and the session ends instead of reporting ready while signals pile
+        // up unacknowledged.
+        let idle = hb * IDLE_HEARTBEATS;
+        let silence = tokio::time::sleep(idle);
+        tokio::pin!(silence);
         // Results go out through this loop: one writer for the stream.
         let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
         let mut results = Results {
@@ -463,7 +475,8 @@ impl Link {
                         return Down::Lost(e);
                     }
                 }
-                m = inbound.message() => match m {
+                () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
+                m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => self.ack(&a),
                         healer_message::Body::Treatment(req) => {

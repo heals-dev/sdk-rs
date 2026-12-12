@@ -39,7 +39,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   so one unverified message can't make the service allocate much. A message to the healer that
   can't go out within 10 s (a stalled stream) counts as a lost connection:
   the probe reconnects with backoff, which starts over after a session that
-  got as far as the healer's Welcome. Text from the healer is logged escaped
+  got as far as the healer's Welcome. So does a healer that sends nothing at
+  all for 3 heartbeat intervals (`IDLE_HEARTBEATS`; it answers every
+  heartbeat), so a peer that went silent can't keep the link "ready". Text from the healer is logged escaped
   and cut to 200 characters.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their

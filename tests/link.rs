@@ -857,3 +857,25 @@ async fn the_backoff_starts_over_after_a_session_that_got_ready() {
     );
     h.stop().await;
 }
+
+/// A healer that goes silent after its Welcome (no acks, no answers to
+/// heartbeats) ends the session after IDLE_HEARTBEATS intervals, instead of
+/// the link reporting ready forever.
+#[tokio::test]
+async fn a_silent_healer_ends_the_session() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Silent;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    ready(&probe).await;
+    // The fake healer's heartbeat is 1 s: lost after 3 s, then a new Hello.
+    let started = std::time::Instant::now();
+    hello_within(&mut h, 8).await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+    h.stop().await;
+}

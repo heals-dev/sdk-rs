@@ -39,6 +39,8 @@ pub enum WelcomeMode {
     Huge,
     /// A proper Welcome, then one message of 100 KiB.
     Big,
+    /// A proper Welcome, then nothing at all: no acks, no heartbeats.
+    Silent,
 }
 
 thread_local! {
@@ -128,6 +130,17 @@ impl probe_link_server::ProbeLink for FakeHealer {
                                 }))
                                 .await;
                         }
+                    }
+                    _ if *me.welcome.lock().unwrap() == WelcomeMode::Silent => {}
+                    // Every heartbeat is answered, as the healer does.
+                    Some(probe_message::Body::Heartbeat(_)) => {
+                        let _ = tx
+                            .send(Ok(pb::HealerMessage {
+                                body: Some(healer_message::Body::Heartbeat(
+                                    pb::Heartbeat::default(),
+                                )),
+                            }))
+                            .await;
                     }
                     Some(probe_message::Body::Signals(b)) if me.acks != Acks::None => {
                         let retry = me.acks == Acks::RetryOnce && {
