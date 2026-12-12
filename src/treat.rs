@@ -275,12 +275,14 @@ impl Executor {
         if outcome != Outcome::Applied || res.undo_ref.is_empty() {
             return;
         }
+        let mut st = self.state.lock().await;
+        // Read after the lock wait: a running step may have held it for its
+        // deadline, and the switch may have been turned on meanwhile.
         if self.kill.load(Ordering::SeqCst) {
             tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
                 "heals: undelivered step not rolled back: the kill switch is on");
             return;
         }
-        let mut st = self.state.lock().await;
         let rollback = st
             .undo
             .get(&res.undo_ref)
@@ -621,6 +623,47 @@ mod tests {
         };
         exec.undelivered(applied).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// The kill switch is read after the wait for the executor lock: turned
+    /// on while another step holds it, no rollback runs.
+    #[tokio::test]
+    async fn the_kill_switch_is_read_after_the_lock_wait_before_a_local_rollback() {
+        let count = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let c = count.clone();
+        let bump = Remedy::new("bump", "d")
+            .apply(|_p| async { Ok(undo(1_u8)) })
+            .rollback(move |_u| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        let kill = Arc::new(AtomicBool::new(false));
+        let exec = Arc::new(Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("bump".to_string(), bump)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            kill.clone(),
+        ));
+        let mut st = exec.state.lock().await;
+        let applied = exec.run(&mut st, &apply(), Params::default()).await;
+        // A step holds the lock while the undelivered result waits for it.
+        let e = exec.clone();
+        let waiting = tokio::spawn(async move { e.undelivered(applied).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        kill.store(true, Ordering::SeqCst);
+        drop(st);
+        waiting.await.unwrap();
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "rolled back with the kill switch on"
+        );
     }
 
     #[tokio::test]
