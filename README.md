@@ -51,6 +51,14 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   heartbeat; the interval its Welcome sets is taken as at most 60 s,
   `MAX_HEARTBEAT`), so a peer that went silent can't keep the link "ready". Text from the healer is logged escaped
   and cut to 200 characters.
+- **Reconnect backoff.** After a lost session the probe waits
+  `min_backoff` (0.5 s), doubling up to `max_backoff` (30 s), plus up to a
+  quarter more at random. The wait starts over at `min_backoff` only after
+  a session that stayed up for at least `max_backoff` after its Welcome
+  (or that ended at its age): the same rule in every heals SDK, so a
+  healer that keeps ending sessions soon after Welcome never gets
+  reconnects more often than once per `max_backoff`. After a refusal or a
+  flood the wait is `max_backoff`.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their
   hex, so a step signed for one connection never runs on another, whoever
