@@ -58,6 +58,8 @@ impl Signal {
         self
     }
 
+    /// When it happened. A time outside years 1 to 9999 (what a protobuf
+    /// Timestamp can hold) is sent as the time it is reported instead.
     pub fn at(mut self, at: SystemTime) -> Self {
         self.at = Some(at);
         self
@@ -95,7 +97,7 @@ impl Signal {
         Ok(Some(pb::Signal {
             id: crate::new_id(),
             r#type: format!("heals.signal.{kind}"),
-            time: Some(self.at.unwrap_or_else(SystemTime::now).into()),
+            time: Some(timestamp(self.at)),
             data: Some(json::to_struct(&self.data)),
             patient: patient.to_string(),
             severity: severity as i32,
@@ -104,6 +106,18 @@ impl Signal {
             subject,
         }))
     }
+}
+
+/// The earliest and latest seconds a protobuf Timestamp can hold
+/// (0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z).
+const TIMESTAMP_SECONDS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
+
+/// `at` as a Timestamp; now when it is unset or out of range, so one bad
+/// event time can't make the signal, or its batch, unusable for the healer.
+fn timestamp(at: Option<SystemTime>) -> prost_types::Timestamp {
+    at.map(prost_types::Timestamp::from)
+        .filter(|t| TIMESTAMP_SECONDS.contains(&t.seconds))
+        .unwrap_or_else(|| SystemTime::now().into())
 }
 
 #[cfg(test)]
@@ -137,6 +151,27 @@ mod tests {
             back["deep"],
             serde_json::json!({"k\u{FFFD}": ["x\u{FFFD}"]})
         );
+    }
+
+    /// A time a Timestamp can't hold is sent as the time of reporting.
+    #[test]
+    fn an_out_of_range_time_is_sent_as_now() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let year = Duration::from_secs(365 * 24 * 60 * 60);
+        let sent = |at: SystemTime| {
+            let s = Signal::new("log", "w").at(at).wire("p").unwrap().unwrap();
+            s.time.unwrap().seconds
+        };
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        for at in [UNIX_EPOCH + year * 9000, UNIX_EPOCH - year * 2000] {
+            let secs = sent(at);
+            assert!(secs >= before && secs < before + 60, "{secs}");
+        }
+        let fine = UNIX_EPOCH + year * 30;
+        assert_eq!(sent(fine), (year * 30).as_secs() as i64);
     }
 
     #[test]
