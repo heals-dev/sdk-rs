@@ -623,7 +623,10 @@ impl Link {
                 dropped,
                 batch_id: 0,
             };
-            let kept = self.keep(&mut batch);
+            let (kept, gone) = self.keep(&mut batch);
+            if let Some(gone) = gone {
+                self.gave_up(gone, "heals: no ack for batch; signals dropped");
+            }
             if let Err(e) = send(tx, msg(probe_message::Body::Signals(batch.clone()))).await {
                 if !kept {
                     self.put_back(batch);
@@ -650,14 +653,15 @@ impl Link {
     }
 
     /// Gives the batch an id and holds it until acknowledged, when the healer
-    /// acknowledges. Past max_pending the oldest is given up.
-    fn keep(&self, batch: &mut pb::SignalBatch) -> bool {
+    /// acknowledges. Past max_pending the oldest is given up: returned, for
+    /// the caller to log once the lock is released.
+    fn keep(&self, batch: &mut pb::SignalBatch) -> (bool, Option<Gone>) {
         let mut st = self.lock();
         // A batch that only reports dropped signals is sent once, without an
         // id, and not kept: keeping it would push out the next oldest batch,
         // whose drop would make another such batch, and so on without end.
         if !st.acks || batch.signals.is_empty() {
-            return false;
+            return (false, None);
         }
         batch.batch_id = st.next_batch;
         st.next_batch += 1;
@@ -668,14 +672,26 @@ impl Link {
                 sends: 1,
             },
         );
+        let mut given_up = None;
         if st.pending.len() > self.cfg.max_pending
             && let Some((oldest, gone)) = st.pending.pop_first()
         {
             st.resend.remove(&oldest);
             st.dropped += gone.batch.signals.len() as u64 + gone.batch.dropped;
-            tracing::warn!(patient = %self.cfg.patient, batch = oldest, "heals: no ack for batch; signals dropped");
+            given_up = Some(Gone {
+                batch: oldest,
+                signals: gone.batch.signals.len(),
+                sends: gone.sends,
+            });
         }
-        true
+        (true, given_up)
+    }
+
+    /// Logs a batch given up. Never called with the state lock held: the
+    /// application's log subscriber may report signals, and enqueue takes
+    /// that lock (it is not reentrant).
+    fn gave_up(&self, g: Gone, what: &'static str) {
+        tracing::warn!(patient = %self.cfg.patient, batch = g.batch, sends = g.sends, signals = g.signals, "{what}");
     }
 
     fn ack(&self, a: &pb::BatchAck) {
@@ -694,13 +710,14 @@ impl Link {
     /// After Welcome every pending batch goes again; a healer that no longer
     /// acknowledges gets them once, without ids.
     async fn resend_pending(&self, tx: &Tx) -> Result<(), String> {
+        let mut gone = Vec::new();
         let batches: Vec<pb::SignalBatch> = {
             let mut st = self.lock();
             st.resend.clear();
             if st.acks {
                 let ids: Vec<u64> = st.pending.keys().copied().collect();
                 ids.into_iter()
-                    .filter_map(|id| self.attempt(&mut st, id))
+                    .filter_map(|id| attempt(&mut st, id, &mut gone))
                     .collect()
             } else {
                 std::mem::take(&mut st.pending)
@@ -712,36 +729,53 @@ impl Link {
                     .collect()
             }
         };
+        for g in gone {
+            self.gave_up(g, "heals: batch never acknowledged; signals dropped");
+        }
         send_all(tx, batches).await
     }
 
     async fn resend_retries(&self, tx: &Tx) -> Result<(), String> {
+        let mut gone = Vec::new();
         let batches: Vec<pb::SignalBatch> = {
             let mut st = self.lock();
             let ids = std::mem::take(&mut st.resend);
             ids.into_iter()
-                .filter_map(|id| self.attempt(&mut st, id))
+                .filter_map(|id| attempt(&mut st, id, &mut gone))
                 .collect()
         };
+        for g in gone {
+            self.gave_up(g, "heals: batch never acknowledged; signals dropped");
+        }
         send_all(tx, batches).await
     }
+}
 
-    /// The pending batch `id`, to send once more, or `None` when it is gone or
-    /// has been sent [`MAX_BATCH_SENDS`] times: then it is given up and its
-    /// signals are reported as dropped.
-    fn attempt(&self, st: &mut State, id: u64) -> Option<pb::SignalBatch> {
-        let p = st.pending.get_mut(&id)?;
-        if p.sends < MAX_BATCH_SENDS {
-            p.sends += 1;
-            return Some(p.batch.clone());
-        }
-        let gone = st.pending.remove(&id)?;
-        st.resend.remove(&id);
-        st.dropped += gone.batch.signals.len() as u64 + gone.batch.dropped;
-        tracing::warn!(patient = %self.cfg.patient, batch = id, sends = MAX_BATCH_SENDS, signals = gone.batch.signals.len(),
-            "heals: batch never acknowledged; signals dropped");
-        None
+/// A batch given up, for the log line written after the lock is released.
+struct Gone {
+    batch: u64,
+    signals: usize,
+    sends: u32,
+}
+
+/// The pending batch `id`, to send once more, or `None` when it is gone or
+/// has been sent [`MAX_BATCH_SENDS`] times: then it is given up, its signals
+/// are reported as dropped, and it is added to `gone` for the log.
+fn attempt(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> Option<pb::SignalBatch> {
+    let p = st.pending.get_mut(&id)?;
+    if p.sends < MAX_BATCH_SENDS {
+        p.sends += 1;
+        return Some(p.batch.clone());
     }
+    let given = st.pending.remove(&id)?;
+    st.resend.remove(&id);
+    st.dropped += given.batch.signals.len() as u64 + given.batch.dropped;
+    gone.push(Gone {
+        batch: id,
+        signals: given.batch.signals.len(),
+        sends: given.sends,
+    });
+    None
 }
 
 async fn send_all(tx: &Tx, batches: Vec<pb::SignalBatch>) -> Result<(), String> {
@@ -1046,6 +1080,62 @@ mod tests {
         });
         drop(u);
         assert_eq!(warnings.load(Ordering::SeqCst), 1);
+    }
+
+    /// Reports a signal on every warning, as a log layer that forwards
+    /// warnings to heals would.
+    struct Reporting(Arc<Link>);
+
+    impl tracing::Subscriber for Reporting {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            if *e.metadata().level() == tracing::Level::WARN {
+                self.0.enqueue(signal());
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A batch given up is logged after the link's lock is released: a log
+    /// subscriber that reports signals doesn't deadlock the link.
+    #[test]
+    fn giving_up_a_batch_logs_outside_the_lock() {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let l = link(100);
+            l.lock().acks = true;
+            let _log = tracing::subscriber::set_default(Reporting(l.clone()));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (tx, mut rx) = mpsc::channel(1024);
+                // Past max_pending (64): the oldest is given up.
+                for _ in 0..=64 {
+                    l.enqueue(signal());
+                    l.flush(&tx, 10).await.unwrap();
+                }
+                // Past MAX_BATCH_SENDS: given up too.
+                for _ in 0..MAX_BATCH_SENDS {
+                    let ids: Vec<u64> = l.lock().pending.keys().copied().collect();
+                    l.lock().resend.extend(ids);
+                    l.resend_retries(&tx).await.unwrap();
+                    while rx.try_recv().is_ok() {}
+                }
+            });
+            let _ = done_tx.send(());
+        });
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the link deadlocked logging under its lock");
     }
 
     #[test]
