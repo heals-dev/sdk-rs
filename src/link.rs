@@ -104,7 +104,7 @@ fn heartbeat(seconds: u32) -> Duration {
     Duration::from_secs(u64::from(seconds.max(1))).min(MAX_HEARTBEAT)
 }
 
-/// How many messages the healer may send in a minute of one session. A
+/// How many messages the healer may send in a minute, over all sessions. A
 /// healer sends a Welcome, an answer to each heartbeat, an ack for each
 /// batch and the steps it signs: far fewer. Past it the session ends and the
 /// reconnect waits the longest backoff, as after a refusal, so a peer that
@@ -226,6 +226,10 @@ pub(crate) struct Link {
     slots: Arc<tokio::sync::Semaphore>,
     /// Steps refused for want of a slot, for sampling their log line.
     busy: AtomicU64,
+    /// The healer's messages, counted across sessions: a peer that ends
+    /// each session before the limit starts the next one with no new
+    /// budget.
+    inbound: Mutex<Inbound>,
 }
 
 struct State {
@@ -439,6 +443,7 @@ impl Link {
             exec,
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_TREATMENTS)),
             busy: AtomicU64::new(0),
+            inbound: Mutex::new(Inbound::new()),
             st: Mutex::new(State {
                 buf: VecDeque::new(),
                 dropped: 0,
@@ -676,7 +681,6 @@ impl Link {
         let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
         let mut results = Results::new(rx, self.exec.clone());
         let mut unconfirmed = Unconfirmed::new(&self.cfg.patient);
-        let mut inbound_count = Inbound::new();
 
         loop {
             // Results first, so nothing else can hold them back.
@@ -692,7 +696,7 @@ impl Link {
                 }
                 () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
-                    Ok(Some(_)) if !inbound_count.counted(tokio::time::Instant::now()) => return Down::Flooded,
+                    Ok(Some(_)) if !self.inbound_counted() => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => {
                             if self.ack(&a) && let Err(e) = self.resend_retries(&tx).await {
@@ -749,6 +753,15 @@ impl Link {
                 }
             }
         }
+    }
+
+    /// Counts one message from the healer: false once there are too many
+    /// in this minute, whichever sessions they came on.
+    fn inbound_counted(&self) -> bool {
+        self.inbound
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .counted(tokio::time::Instant::now())
     }
 
     /// Sends the signals buffered when it starts, and no more: signals

@@ -37,7 +37,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   healer's Welcome each have a 10 s deadline, and a message from the healer
   may be at most 64 KiB (`MAX_RECV_BYTES`; a signed step is about 10 KiB),
   so one unverified message can't make the service allocate much. More than
-  1000 messages from the healer in a minute (`MAX_HEALER_MESSAGES_PER_MINUTE`)
+  1000 messages from the healer in a minute (`MAX_HEALER_MESSAGES_PER_MINUTE`,
+  counted across sessions, so ending a session doesn't start a new count)
   end the session, and the probe waits the longest backoff before it
   reconnects; a step refused before its signature is checked is labelled
   from its id and index alone, its params never decoded. A message to the healer that

@@ -951,3 +951,51 @@ async fn a_flood_of_healer_messages_ends_the_session() {
     );
     h.stop().await;
 }
+
+/// Sends `n` heartbeat answers on the current session; false once the
+/// session is gone.
+async fn beats(h: &common::Running, n: u32) -> bool {
+    for _ in 0..n {
+        let Some(tx) = h.healer.out.lock().unwrap().clone() else {
+            return false;
+        };
+        let beat = pb::HealerMessage {
+            body: Some(healer_message::Body::Heartbeat(pb::Heartbeat::default())),
+        };
+        if tx.send(Ok(beat)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The limit on the healer's messages holds across sessions: a peer that
+/// ends each session before the limit doesn't get a new budget with the
+/// next one.
+#[tokio::test]
+async fn the_healer_message_limit_spans_sessions() {
+    let mut h = start(None, Acks::All).await;
+    let mut cfg = config(h.addr);
+    cfg.min_backoff = Duration::from_millis(20);
+    cfg.max_backoff = Duration::from_millis(800);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    ready(&probe).await;
+    let half = heals::MAX_HEALER_MESSAGES_PER_MINUTE / 2 + 1;
+    assert!(beats(&h, half).await);
+    // The healer ends the session; the probe comes back soon after.
+    drop_session(&h, &probe).await;
+    hello_within(&mut h, 8).await;
+    // Over the limit in the minute: the session ends, and the reconnect
+    // waits the longest backoff.
+    let flood = std::time::Instant::now();
+    beats(&h, half).await;
+    hello_within(&mut h, 8).await;
+    assert!(
+        flood.elapsed() >= Duration::from_millis(800),
+        "reconnected after {:?}",
+        flood.elapsed()
+    );
+    h.stop().await;
+}
