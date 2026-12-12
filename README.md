@@ -50,7 +50,10 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect (protocol 1.2 and later).
   A batch carries at most 1 MiB; a signal over 64 KiB encoded is dropped and
-  counted when it is reported, never buffered. A batch is sent at most 5
+  counted when it is reported, never buffered. Buffered signals and pending
+  batches are held encoded, so the memory they take is bounded by
+  `max_buffer` × 64 KiB and `max_pending` × 1 MiB, however much compact
+  data would expand once decoded. A batch is sent at most 5
   times (`MAX_BATCH_SENDS`: the first send, resends after a reconnect,
   retries); one the healer never acknowledges is then given up and counted
   as dropped, so it can't keep the link in a loop. A reconnect charges a send

@@ -175,7 +175,9 @@ pub(crate) struct Link {
 }
 
 struct State {
-    buf: VecDeque<pb::Signal>,
+    /// Signals as encoded, so memory is bounded by their encoded size
+    /// (decoded, compact data can take many times more).
+    buf: VecDeque<Vec<u8>>,
     dropped: u64,
     status: &'static str,
     session: String,
@@ -186,10 +188,20 @@ struct State {
     resend: BTreeSet<u64>,
 }
 
-/// A batch awaiting its ack, and how many times it has been sent.
+/// A batch awaiting its ack, kept encoded (see `State::buf`), and how many
+/// times it has been sent.
 struct Pending {
-    batch: pb::SignalBatch,
+    encoded: Vec<u8>,
+    signals: usize,
+    dropped: u64,
     sends: u32,
+}
+
+impl Pending {
+    /// The batch, decoded to be sent.
+    fn batch(&self) -> pb::SignalBatch {
+        pb::SignalBatch::decode(self.encoded.as_slice()).unwrap_or_default()
+    }
 }
 
 /// The session's treatment results waiting to go out. However the session
@@ -332,13 +344,13 @@ impl Link {
     /// over [`MAX_SIGNAL_BYTES`] is dropped and counted here, not kept until
     /// the healer is reachable.
     pub(crate) fn enqueue(&self, s: pb::Signal) {
-        let too_big = s.encoded_len() > MAX_SIGNAL_BYTES;
+        let encoded = s.encode_to_vec();
         let mut st = self.lock();
-        if too_big {
+        if encoded.len() > MAX_SIGNAL_BYTES {
             st.dropped += 1;
             return;
         }
-        st.buf.push_back(s);
+        st.buf.push_back(encoded);
         while st.buf.len() > self.cfg.max_buffer {
             st.buf.pop_front();
             st.dropped += 1;
@@ -645,7 +657,7 @@ impl Link {
     fn put_back(&self, batch: pb::SignalBatch) {
         let mut st = self.lock();
         for s in batch.signals.into_iter().rev() {
-            st.buf.push_front(s);
+            st.buf.push_front(s.encode_to_vec());
         }
         st.dropped += batch.dropped;
         while st.buf.len() > self.cfg.max_buffer {
@@ -670,7 +682,9 @@ impl Link {
         st.pending.insert(
             batch.batch_id,
             Pending {
-                batch: batch.clone(),
+                encoded: batch.encode_to_vec(),
+                signals: batch.signals.len(),
+                dropped: batch.dropped,
                 sends: 1,
             },
         );
@@ -679,10 +693,10 @@ impl Link {
             && let Some((oldest, gone)) = st.pending.pop_first()
         {
             st.resend.remove(&oldest);
-            st.dropped += gone.batch.signals.len() as u64 + gone.batch.dropped;
+            st.dropped += gone.signals as u64 + gone.dropped;
             given_up = Some(Gone {
                 batch: oldest,
-                signals: gone.batch.signals.len(),
+                signals: gone.signals,
                 sends: gone.sends,
             });
         }
@@ -728,7 +742,7 @@ impl Link {
                     let b = if i == 0 {
                         attempt(&mut st, id, &mut gone)
                     } else {
-                        st.pending.get(&id).map(|p| p.batch.clone())
+                        st.pending.get(&id).map(Pending::batch)
                     };
                     batches.extend(b);
                 }
@@ -738,7 +752,7 @@ impl Link {
                     .into_values()
                     .map(|p| pb::SignalBatch {
                         batch_id: 0,
-                        ..p.batch
+                        ..p.batch()
                     })
                     .collect()
             }
@@ -779,14 +793,14 @@ fn attempt(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> Option<pb::SignalBa
     let p = st.pending.get_mut(&id)?;
     if p.sends < MAX_BATCH_SENDS {
         p.sends += 1;
-        return Some(p.batch.clone());
+        return Some(p.batch());
     }
     let given = st.pending.remove(&id)?;
     st.resend.remove(&id);
-    st.dropped += given.batch.signals.len() as u64 + given.batch.dropped;
+    st.dropped += given.signals as u64 + given.dropped;
     gone.push(Gone {
         batch: id,
-        signals: given.batch.signals.len(),
+        signals: given.signals,
         sends: given.sends,
     });
     None
@@ -814,25 +828,29 @@ async fn send_within(tx: &Tx, m: pb::ProbeMessage, wait: Duration) -> Result<(),
     }
 }
 
-/// The next batch: at most `max_batch` signals and [`MAX_BATCH_BYTES`]
-/// encoded. A signal over [`MAX_SIGNAL_BYTES`] is dropped and counted.
+/// The next batch, decoded: at most `max_batch` signals and
+/// [`MAX_BATCH_BYTES`] encoded. A signal over [`MAX_SIGNAL_BYTES`] (or one
+/// that doesn't decode) is dropped and counted.
 fn take(st: &mut State, max_batch: usize) -> Vec<pb::Signal> {
     let mut batch = Vec::new();
     let mut size = 0;
     while batch.len() < max_batch {
-        let Some(n) = st.buf.front().map(Message::encoded_len) else {
+        let Some(n) = st.buf.front().map(Vec::len) else {
             break;
         };
-        if n > MAX_SIGNAL_BYTES {
-            st.buf.pop_front();
-            st.dropped += 1;
-            continue;
-        }
-        if !batch.is_empty() && size + n > MAX_BATCH_BYTES {
+        if !batch.is_empty() && n <= MAX_SIGNAL_BYTES && size + n > MAX_BATCH_BYTES {
             break;
         }
-        batch.extend(st.buf.pop_front());
-        size += n;
+        let Some(bytes) = st.buf.pop_front() else {
+            break;
+        };
+        match pb::Signal::decode(bytes.as_slice()) {
+            Ok(s) if n <= MAX_SIGNAL_BYTES => {
+                batch.push(s);
+                size += n;
+            }
+            _ => st.dropped += 1,
+        }
     }
     batch
 }
@@ -921,9 +939,9 @@ mod tests {
             pending: BTreeMap::new(),
             resend: BTreeSet::new(),
         };
-        st.buf.push_back(big(MAX_SIGNAL_BYTES + 1));
+        st.buf.push_back(big(MAX_SIGNAL_BYTES + 1).encode_to_vec());
         for _ in 0..20 {
-            st.buf.push_back(big(60 << 10));
+            st.buf.push_back(big(60 << 10).encode_to_vec());
         }
         let first = take(&mut st, 500);
         assert_eq!(st.dropped, 1);
@@ -1171,6 +1189,36 @@ mod tests {
         let st = l.status();
         assert_eq!((st.pending, st.dropped), (1, 1), "{st:?}");
         assert!(l.lock().pending.contains_key(&2));
+    }
+
+    /// Buffered and pending signals are held encoded: memory is bounded by
+    /// their encoded size, however compact data would expand decoded.
+    #[tokio::test]
+    async fn signals_are_held_encoded() {
+        let l = link(100);
+        l.lock().acks = true;
+        let compact = pb::Signal {
+            id: "x".into(),
+            data: Some(crate::json::to_struct(
+                serde_json::json!({ "l": vec![true; 10_000] })
+                    .as_object()
+                    .unwrap(),
+            )),
+            ..Default::default()
+        };
+        let size = compact.encoded_len();
+        l.enqueue(compact.clone());
+        assert_eq!(l.lock().buf[0].len(), size);
+        let (tx, mut rx) = mpsc::channel(8);
+        l.flush(&tx, 10).await.unwrap();
+        let Some(probe_message::Body::Signals(sent)) = rx.recv().await.unwrap().body else {
+            panic!("not a batch");
+        };
+        assert_eq!(sent.signals, vec![compact]);
+        let st = l.lock();
+        let p = &st.pending[&1];
+        assert!(p.encoded.len() <= size + 16);
+        assert_eq!(p.batch(), sent);
     }
 
     #[test]
