@@ -5,8 +5,8 @@
 //! in Welcome) each batch carries a batch_id and stays pending until its
 //! BatchAck; after a reconnect pending batches are sent again, oldest first;
 //! an ack with `retry` sends the batch again at the next heartbeat. Pending
-//! batches are bounded: past the limit the oldest is given up and reported
-//! as dropped. They live in memory. A pending batch is sent at most
+//! batches are bounded: at the limit no new batch is sent, and signals wait
+//! in the buffer, where a flood drops its own repeats. They live in memory. A pending batch is sent at most
 //! [`MAX_BATCH_SENDS`] times, every send counted: one the healer never
 //! acknowledges (say it can't store it) is then given up and reported as
 //! dropped, so it can't hold the link in a loop of resends. After a
@@ -935,12 +935,18 @@ impl Link {
 
     /// Sends the signals buffered when it starts, and no more: signals
     /// reported meanwhile wait for the next flush, so a steady flood can't
-    /// keep the loop from results, heartbeats and retries.
+    /// keep the loop from results, heartbeats and retries. While max_pending
+    /// batches wait for an ack it sends none: the signals wait in the
+    /// buffer, where a flood drops its own (see [`Buffer`]), instead of
+    /// pushing the oldest pending batch out, whatever incident it holds.
     async fn flush(&self, tx: &Tx, max_batch: usize) -> Result<(), String> {
         let mut budget = self.lock().buf.len();
         loop {
             let (signals, dropped) = {
                 let mut st = self.lock();
+                if st.acks && st.pending.len() >= self.cfg.max_pending {
+                    return Ok(());
+                }
                 let before = st.buf.len();
                 let signals = take(&mut st, max_batch.min(budget));
                 budget -= before - st.buf.len();
@@ -1655,6 +1661,36 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    /// While the healer doesn't acknowledge, a flood of one signal fills the
+    /// buffer, not pending: another incident's batch still waits for its ack
+    /// after any number of flushes, and the buffered signals go once an ack
+    /// makes room.
+    #[tokio::test]
+    async fn a_flood_cant_push_a_batch_out_of_pending() {
+        let l = link(10);
+        l.lock().acks = true;
+        let (tx, mut rx) = mpsc::channel(1024);
+        l.enqueue(signal_of("critical"));
+        l.flush(&tx, 500).await.unwrap();
+        for _ in 0..200 {
+            l.enqueue(signal_of("noisy"));
+            l.flush(&tx, 500).await.unwrap();
+            while rx.try_recv().is_ok() {}
+        }
+        {
+            let st = l.lock();
+            assert!(st.pending.contains_key(&1), "batch 1 was given up");
+            assert_eq!((st.pending.len(), st.buf.len()), (64, 10));
+        }
+        l.ack(&pb::BatchAck {
+            batch_id: 1,
+            ..Default::default()
+        });
+        l.flush(&tx, 500).await.unwrap();
+        let st = l.lock();
+        assert_eq!((st.pending.len(), st.buf.len()), (64, 0));
+    }
+
     /// A batch given up is logged after the link's lock is released: a log
     /// subscriber that reports signals doesn't deadlock the link.
     #[test]
@@ -1670,7 +1706,7 @@ mod tests {
                 .unwrap();
             rt.block_on(async {
                 let (tx, mut rx) = mpsc::channel(1024);
-                // Past max_pending (64): the oldest is given up.
+                // Up to max_pending (64), then the buffer holds them.
                 for _ in 0..=64 {
                     l.enqueue(signal());
                     l.flush(&tx, 10).await.unwrap();

@@ -203,40 +203,26 @@ async fn a_retry_ack_sends_the_batch_again_at_the_next_heartbeat() {
     h.stop().await;
 }
 
+/// While max_pending batches wait for an ack no new batch is sent: signals
+/// wait in the buffer, and no pending batch is given up for a newer one.
 #[tokio::test]
-async fn pending_is_bounded_and_the_oldest_is_reported_dropped() {
+async fn pending_is_bounded_and_signals_wait_in_the_buffer() {
     let mut h = start(None, Acks::None).await;
     let mut cfg = config(h.addr);
     cfg.max_pending = 2;
     let probe = Probe::new(cfg).unwrap();
     probe.start();
     ready(&probe).await;
-    for _ in 0..3 {
+    for _ in 0..2 {
         probe.signal(Signal::new("crash", "cache")).unwrap();
         h.next(is_batch).await;
     }
     wait_pending(&probe, 2).await;
-    let batch = |m: pb::ProbeMessage| match m.body {
-        Some(probe_message::Body::Signals(b)) => b,
-        _ => unreachable!(),
-    };
-    // The given-up batch is reported once, in a batch of its own with no id.
-    let report = batch(h.next(is_batch).await);
-    assert_eq!(
-        (report.batch_id, report.dropped, report.signals.len()),
-        (0, 1, 0)
-    );
     probe.signal(Signal::new("crash", "cache")).unwrap();
-    let b = batch(h.next(is_batch).await);
-    assert_eq!((b.batch_id, b.dropped), (4, 0));
-    // Batch 4 pushes out batch 2: one more report, then the link goes quiet.
-    let report = batch(h.next(is_batch).await);
-    assert_eq!((report.batch_id, report.dropped), (0, 1));
     let more = tokio::time::timeout(Duration::from_millis(400), h.next(is_batch)).await;
-    assert!(
-        more.is_err(),
-        "the link keeps sending batches to a silent healer"
-    );
+    assert!(more.is_err(), "a batch was sent while pending was full");
+    let status = probe.status();
+    assert_eq!((status.pending, status.buffered), (2, 1));
     h.stop().await;
 }
 

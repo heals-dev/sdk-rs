@@ -76,7 +76,10 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   batches are held encoded, so the memory they take is bounded by
   `max_buffer` × 64 KiB and `max_pending` × 1 MiB, however much compact
   data would expand once decoded; a batch is decoded only as it goes out,
-  one at a time (one waits for the stream, never a backlog). A batch is sent at most 5
+  one at a time (one waits for the stream, never a backlog). While
+  `max_pending` batches (64 by default) wait for an ack, no new batch is
+  sent and signals wait in the buffer, so a flood can't push another
+  incident's batch out. A batch is sent at most 5
   times (`MAX_BATCH_SENDS`: the first send, resends after a reconnect,
   retries, every one counted); one the healer never acknowledges is then
   given up and counted as dropped, so it can't keep the link in a loop.
