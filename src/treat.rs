@@ -29,7 +29,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use prost::Message;
 use tokio::sync::Mutex;
 
 use crate::admission::{self, Context, Key, Reason};
@@ -633,16 +632,63 @@ fn fail(res: &mut TreatmentResult, detail: String) {
     res.detail = detail.chars().take(200).collect();
 }
 
+/// The treatment id and step index of an unverified step, to label its
+/// refusal: a scan of the payload's top-level fields that reads those two
+/// and skips every other one by its wire type, never decoding it (the params
+/// Struct above all). A peer without the signing key can make the probe
+/// refuse as many steps as it sends, so labelling one must cost no more
+/// than reading its bytes once. A payload that can't be scanned labels
+/// nothing.
+pub(crate) fn label(payload: &[u8]) -> (String, u32) {
+    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+    let mut buf = payload;
+    let (mut id, mut index) = (String::new(), 0_u32);
+    while !buf.is_empty() {
+        let Ok((tag, wire)) = decode_key(&mut buf) else {
+            return Default::default();
+        };
+        match (tag, wire) {
+            (1, WireType::LengthDelimited) => {
+                let Some(n) = decode_varint(&mut buf)
+                    .ok()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|&n| n <= buf.len())
+                else {
+                    return Default::default();
+                };
+                let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+                    return Default::default();
+                };
+                id = text.to_string();
+                buf = &buf[n..];
+            }
+            // As prost reads a uint32: the low 32 bits.
+            (2, WireType::Varint) => match decode_varint(&mut buf) {
+                Ok(v) => index = v as u32,
+                Err(_) => return Default::default(),
+            },
+            _ => {
+                if skip_field(wire, tag, &mut buf, DecodeContext::default()).is_err() {
+                    return Default::default();
+                }
+            }
+        }
+    }
+    (id, index)
+}
+
 pub(crate) fn rejected(
     env: &SignedEnvelope,
     step: Option<TreatmentStep>,
     reason: Reason,
 ) -> TreatmentResult {
-    let step =
-        step.unwrap_or_else(|| TreatmentStep::decode(env.payload.as_slice()).unwrap_or_default());
+    let (treatment_id, step_index) = match step {
+        Some(s) => (s.treatment_id, s.step_index),
+        None => label(&env.payload),
+    };
     TreatmentResult {
-        treatment_id: step.treatment_id,
-        step_index: step.step_index,
+        treatment_id,
+        step_index,
         outcome: pb::Outcome::Rejected as i32,
         reject_reason: reason.wire() as i32,
         ..Default::default()
@@ -671,6 +717,7 @@ fn prune(st: &mut State, mono: Duration) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use prost::Message;
     use crate::remedy::undo;
 
     fn executor() -> Executor {
@@ -974,6 +1021,30 @@ pub(crate) mod tests {
         let mut st = exec.state.lock().await;
         let p = serde_json::json!({ "to": to }).as_object().unwrap().clone();
         exec.run(&mut st, &step, p).await
+    }
+
+    /// A refusal is labelled from the payload's id and index alone: params
+    /// that would not even decode are skipped, never read.
+    #[test]
+    fn a_refusal_is_labelled_without_decoding_the_params() {
+        let step = TreatmentStep {
+            treatment_id: "t-1".into(),
+            step_index: 3,
+            remedy: "bump".into(),
+            ..Default::default()
+        };
+        let mut payload = step.encode_to_vec();
+        assert_eq!(label(&payload), ("t-1".to_string(), 3));
+        // params (field 6) holding bytes that are no Struct.
+        payload.extend_from_slice(&[0x32, 4, 0xff, 0xff, 0xff, 0xff]);
+        let env = SignedEnvelope {
+            payload,
+            ..Default::default()
+        };
+        let r = rejected(&env, None, Reason::RateLimited);
+        assert_eq!((r.treatment_id.as_str(), r.step_index), ("t-1", 3));
+        // Cut short: nothing.
+        assert_eq!(label(&[0x0a, 9, b'x']), (String::new(), 0));
     }
 
     /// A clock a test moves: a wall clock and a monotonic one, both set by

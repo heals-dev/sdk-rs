@@ -889,3 +889,36 @@ async fn a_silent_healer_ends_the_session() {
     );
     h.stop().await;
 }
+
+/// A healer that floods the session (more than
+/// MAX_HEALER_MESSAGES_PER_MINUTE messages in a minute) ends it, and the
+/// probe waits the longest backoff before it connects again.
+#[tokio::test]
+async fn a_flood_of_healer_messages_ends_the_session() {
+    let mut h = start(None, Acks::All).await;
+    let mut cfg = config(h.addr);
+    cfg.max_backoff = Duration::from_millis(500);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    ready(&probe).await;
+    let flood = std::time::Instant::now();
+    for _ in 0..=heals::MAX_HEALER_MESSAGES_PER_MINUTE {
+        let Some(tx) = h.healer.out.lock().unwrap().clone() else {
+            break;
+        };
+        let beat = pb::HealerMessage {
+            body: Some(healer_message::Body::Heartbeat(pb::Heartbeat::default())),
+        };
+        if tx.send(Ok(beat)).await.is_err() {
+            break;
+        }
+    }
+    hello_within(&mut h, 8).await;
+    assert!(
+        flood.elapsed() >= Duration::from_millis(500),
+        "reconnected after {:?}",
+        flood.elapsed()
+    );
+    h.stop().await;
+}

@@ -35,7 +35,8 @@
 //! that stops granting HTTP/2 window) ends the session like a lost
 //! connection: the link reconnects with backoff. So does silence from the
 //! healer for [`IDLE_HEARTBEATS`] heartbeat intervals (it answers every
-//! heartbeat).
+//! heartbeat). More than [`MAX_HEALER_MESSAGES_PER_MINUTE`] messages from
+//! the healer end the session, and the reconnect waits the longest backoff.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
@@ -88,6 +89,40 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many heartbeat intervals may pass with nothing at all from the
 /// healer (it answers every heartbeat) before the session counts as lost.
 pub const IDLE_HEARTBEATS: u32 = 3;
+
+/// How many messages the healer may send in a minute of one session. A
+/// healer sends a Welcome, an answer to each heartbeat, an ack for each
+/// batch and the steps it signs: far fewer. Past it the session ends and the
+/// reconnect waits the longest backoff, as after a refusal, so a peer that
+/// holds the link (without the signing key) can't keep the service decoding
+/// and refusing what it sends.
+pub const MAX_HEALER_MESSAGES_PER_MINUTE: u32 = 1000;
+
+/// Counts the healer's messages in fixed one-minute windows of monotonic
+/// time (see [`MAX_HEALER_MESSAGES_PER_MINUTE`]).
+struct Inbound {
+    window: tokio::time::Instant,
+    count: u32,
+}
+
+impl Inbound {
+    fn new() -> Self {
+        Inbound {
+            window: tokio::time::Instant::now(),
+            count: 0,
+        }
+    }
+
+    /// Counts one message at `now`: false once there are too many.
+    fn counted(&mut self, now: tokio::time::Instant) -> bool {
+        if now.duration_since(self.window) >= Duration::from_secs(60) {
+            self.window = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count <= MAX_HEALER_MESSAGES_PER_MINUTE
+    }
+}
 
 /// Refuses a plaintext link (no TLS) to a healer that is not on loopback: a
 /// 127.0.0.0/8 or `::1` address, or a name whose every address is one of
@@ -367,6 +402,8 @@ impl Drop for Unconfirmed {
 
 enum Down {
     Refused,
+    /// The healer sent more than [`MAX_HEALER_MESSAGES_PER_MINUTE`].
+    Flooded,
     Lost(String),
 }
 
@@ -458,6 +495,11 @@ impl Link {
             }
             let wait = match &down {
                 Down::Refused => self.cfg.max_backoff,
+                Down::Flooded => {
+                    tracing::warn!(patient = %self.cfg.patient, max = MAX_HEALER_MESSAGES_PER_MINUTE,
+                        "heals: the healer sent too many messages in a minute; reconnecting after the longest backoff");
+                    self.cfg.max_backoff
+                }
                 Down::Lost(e) => {
                     tracing::debug!(patient = %self.cfg.patient, error = %crate::logged(e), "heals: healer link down");
                     backoff
@@ -608,6 +650,7 @@ impl Link {
         let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
         let mut results = Results::new(rx, self.exec.clone());
         let mut unconfirmed = Unconfirmed::new(&self.cfg.patient);
+        let mut inbound_count = Inbound::new();
 
         loop {
             // Results first, so nothing else can hold them back.
@@ -623,6 +666,7 @@ impl Link {
                 }
                 () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
+                    Ok(Some(_)) if !inbound_count.counted(tokio::time::Instant::now()) => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => self.ack(&a),
                         healer_message::Body::Heartbeat(_) => unconfirmed.answered(),
@@ -1045,6 +1089,18 @@ mod tests {
         assert!(size <= MAX_BATCH_BYTES && !first.is_empty() && first.len() < 20);
         let rest = take(&mut st, 500);
         assert_eq!(first.len() + rest.len(), 20);
+    }
+
+    #[test]
+    fn healer_messages_are_bounded_per_minute() {
+        let mut inbound = Inbound::new();
+        let start = inbound.window;
+        for _ in 0..MAX_HEALER_MESSAGES_PER_MINUTE {
+            assert!(inbound.counted(start + Duration::from_secs(59)));
+        }
+        assert!(!inbound.counted(start + Duration::from_secs(59)));
+        // A new minute starts the count over.
+        assert!(inbound.counted(start + Duration::from_secs(60)));
     }
 
     #[tokio::test]

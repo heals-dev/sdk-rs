@@ -36,7 +36,11 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   `Probe::new` refuses any other address. Connecting (TCP and TLS) and the
   healer's Welcome each have a 10 s deadline, and a message from the healer
   may be at most 64 KiB (`MAX_RECV_BYTES`; a signed step is about 10 KiB),
-  so one unverified message can't make the service allocate much. A message to the healer that
+  so one unverified message can't make the service allocate much. More than
+  1000 messages from the healer in a minute (`MAX_HEALER_MESSAGES_PER_MINUTE`)
+  end the session, and the probe waits the longest backoff before it
+  reconnects; a step refused before its signature is checked is labelled
+  from its id and index alone, its params never decoded. A message to the healer that
   can't go out within 10 s (a stalled stream) counts as a lost connection:
   the probe reconnects with backoff, which starts over after a session that
   got as far as the healer's Welcome. So does a healer that sends nothing at
