@@ -295,8 +295,15 @@ impl Link {
     pub(crate) async fn run(self: Arc<Self>) {
         let mut backoff = self.cfg.min_backoff;
         loop {
-            let down = self.session().await;
+            let mut reached = false;
+            let down = self.session(&mut reached).await;
             self.set_status("disconnected", "");
+            // A session that got as far as Welcome starts the backoff over:
+            // otherwise, after a few disconnects in the life of the process,
+            // each one would cost the maximum.
+            if reached {
+                backoff = self.cfg.min_backoff;
+            }
             let wait = match &down {
                 Down::Refused => self.cfg.max_backoff,
                 Down::Lost(e) => {
@@ -367,7 +374,7 @@ impl Link {
             .map_err(|e| format!("{e:?}"))
     }
 
-    async fn session(self: &Arc<Self>) -> Down {
+    async fn session(self: &Arc<Self>, reached: &mut bool) -> Down {
         self.set_status("connecting", "");
         let channel = match self.channel().await {
             Ok(c) => c,
@@ -420,6 +427,7 @@ impl Link {
             return Down::Lost("welcome for another connection".into());
         }
         self.set_status("ready", &welcome.session_id);
+        *reached = true;
         // Treatments are admitted only for this session (protocol 1.3).
         let session = welcome.session_id.clone();
         self.lock().acks = acknowledges(&welcome.protocol_version);

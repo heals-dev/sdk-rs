@@ -38,7 +38,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   may be at most 64 KiB (`MAX_RECV_BYTES`; a signed step is about 10 KiB),
   so one unverified message can't make the service allocate much. A message to the healer that
   can't go out within 10 s (a stalled stream) counts as a lost connection:
-  the probe reconnects with backoff. Text from the healer is logged escaped
+  the probe reconnects with backoff, which starts over after a session that
+  got as far as the healer's Welcome. Text from the healer is logged escaped
   and cut to 200 characters.
 - **The session is this connection's.** Each Hello carries 16 fresh random
   bytes; the probe drops a Welcome whose session id doesn't start with their

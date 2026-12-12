@@ -823,3 +823,37 @@ async fn steps_refused_by_validate_count_against_the_rate_limit() {
     assert_eq!(r.reject_reason, RejectReason::RateLimited as i32, "{r:?}");
     h.stop().await;
 }
+
+/// The reconnect backoff starts over after a session that reached Welcome:
+/// a disconnect late in the life of the probe costs the minimum, not the
+/// maximum.
+#[tokio::test]
+async fn the_backoff_starts_over_after_a_session_that_got_ready() {
+    let h = start(None, Acks::All).await;
+    let mut cfg = config(h.addr);
+    cfg.min_backoff = Duration::from_millis(50);
+    cfg.max_backoff = Duration::from_secs(3);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    let mut waited = Duration::ZERO;
+    for _ in 0..8 {
+        ready(&probe).await;
+        let session = probe.status().session;
+        // The healer ends the stream.
+        h.healer.out.lock().unwrap().take();
+        let lost = std::time::Instant::now();
+        for _ in 0..400 {
+            let st = probe.status();
+            if st.state == "ready" && st.session != session {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        waited = lost.elapsed();
+    }
+    assert!(
+        waited < Duration::from_secs(1),
+        "reconnecting took {waited:?}"
+    );
+    h.stop().await;
+}
