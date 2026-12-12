@@ -365,7 +365,9 @@ impl Executor {
     /// A session hands on all its results at once. Their rollbacks run
     /// under one hold of the lock, newest apply first: an undo restores the
     /// state its apply found, so undoing an older step first would let a
-    /// newer undo bring its effect back.
+    /// newer undo bring its effect back. A step that a newer apply not in
+    /// `results` has followed (a step of the next session that got the lock
+    /// first) is not rolled back: its undo would overwrite that apply.
     pub(crate) async fn undelivered_all(&self, results: Vec<TreatmentResult>) {
         let mut todo = Vec::new();
         for res in results {
@@ -406,7 +408,19 @@ impl Executor {
             }
         }
         kept.sort_by_key(|k| std::cmp::Reverse(k.0));
-        for (_, res) in kept {
+        let batch: Vec<u64> = kept.iter().map(|k| k.0).collect();
+        for (seq, res) in kept {
+            // An apply kept after this one, and not handed on with it (a step
+            // of a later session that got the lock first, say), ran on the
+            // state this one left: undoing this one now would overwrite its
+            // effect, which the healer has as applied. Left as it is; the
+            // healer marks this step unknown and freezes the patient.
+            let newer_in_batch = batch.iter().filter(|&&s| s > seq).count() as u64;
+            if st.seq - seq > newer_in_batch {
+                tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                    "heals: undelivered step not rolled back: a newer step has applied since");
+                continue;
+            }
             // Read after the lock wait: a running step may have held it for
             // its deadline, and the switch may have been turned on meanwhile.
             if self.kill.load(Ordering::SeqCst) {
@@ -968,6 +982,22 @@ pub(crate) mod tests {
             0,
             "an older step's effect came back"
         );
+    }
+
+    /// A step of a later session that applies before an undelivered one is
+    /// handed on (it got the lock first) is not overwritten by the older
+    /// step's local rollback.
+    #[tokio::test]
+    async fn an_undelivered_step_is_not_rolled_back_over_a_newer_apply() {
+        let (restored, _rolled) = tokio::sync::mpsc::unbounded_channel();
+        let (exec, state) = setter(restored);
+        let a = set(&exec, 1).await;
+        let b = set(&exec, 2).await;
+        assert_eq!(b.outcome, Outcome::Applied as i32);
+        exec.undelivered_all(vec![a.clone()]).await;
+        assert_eq!(state.load(Ordering::SeqCst), 2, "B's effect was undone");
+        // A's undo is still kept: the healer may roll it back itself.
+        assert!(exec.state.lock().await.undo.contains_key(&a.undo_ref));
     }
 
     /// An executor whose "set" remedy sets a value (its undo: the value it
