@@ -656,12 +656,17 @@ fn fail(res: &mut TreatmentResult, detail: String) {
 /// Struct above all). A peer without the signing key can make the probe
 /// refuse as many steps as it sends, so labelling one must cost no more
 /// than reading its bytes once. A payload that can't be scanned labels
-/// nothing.
+/// nothing. Only the first [`LABEL_FIELDS`] fields are read: a step is
+/// encoded in field order, so its id and index come first, and a payload of
+/// thousands of tiny fields costs no more than one of a few.
 pub(crate) fn label(payload: &[u8]) -> (String, u32) {
     use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
     let mut buf = payload;
     let (mut id, mut index) = (String::new(), 0_u32);
-    while !buf.is_empty() {
+    for _ in 0..LABEL_FIELDS {
+        if buf.is_empty() {
+            break;
+        }
         let Ok((tag, wire)) = decode_key(&mut buf) else {
             return Default::default();
         };
@@ -694,6 +699,9 @@ pub(crate) fn label(payload: &[u8]) -> (String, u32) {
     }
     (id, index)
 }
+
+/// How many top-level fields of an unverified step [`label`] reads.
+const LABEL_FIELDS: usize = 32;
 
 pub(crate) fn rejected(
     env: &SignedEnvelope,
@@ -1079,6 +1087,24 @@ pub(crate) mod tests {
         assert_eq!((r.treatment_id.as_str(), r.step_index), ("t-1", 3));
         // Cut short: nothing.
         assert_eq!(label(&[0x0a, 9, b'x']), (String::new(), 0));
+    }
+
+    /// Only the first LABEL_FIELDS fields are read: a payload of many tiny
+    /// fields is not walked to its end.
+    #[test]
+    fn a_label_reads_only_the_first_fields() {
+        let mut payload = TreatmentStep {
+            treatment_id: "t-1".into(),
+            step_index: 3,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        // 40 unknown varint fields (number 15), then another id.
+        for _ in 0..40 {
+            payload.extend_from_slice(&[0x78, 1]);
+        }
+        payload.extend_from_slice(&[0x0a, 4, b'l', b'a', b't', b'e']);
+        assert_eq!(label(&payload), ("t-1".to_string(), 3));
     }
 
     /// A clock a test moves: a wall clock and a monotonic one, both set by
