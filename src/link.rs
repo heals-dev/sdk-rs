@@ -17,7 +17,9 @@
 //! session ends before it is sent can't reach the healer on another session
 //! (it takes a result only on the session the step was issued for): the
 //! executor logs it and rolls an applied step back here
-//! ([`Executor::undelivered`]).
+//! ([`Executor::undelivered`]). A result that was sent, but that the healer
+//! had not confirmed reading when the session ended (see [`Unconfirmed`]), is
+//! logged as possibly undelivered and not rolled back.
 //!
 //! Each connection's Hello carries 16 fresh random bytes (`probe_nonce`); a
 //! Welcome whose session id doesn't start with their hex and a "." is not for
@@ -221,6 +223,70 @@ impl Results {
 impl Drop for Results {
     fn drop(&mut self) {
         self.lose(None);
+    }
+}
+
+/// The most sent results kept until the healer confirms them.
+const MAX_UNCONFIRMED: usize = 64;
+
+/// Treatment results sent on this session that the healer may not have read
+/// yet. The protocol has no acknowledgement for a result, and a send only
+/// puts it in the stream's queue; but the healer reads the stream in order
+/// and answers every heartbeat, so its n-th heartbeat answer means it has
+/// read everything sent before the n-th heartbeat. A result is kept with the
+/// number of the next heartbeat, and forgotten once that many answers came.
+/// Whatever is left when the session ends is logged as possibly undelivered
+/// (it may have arrived, so it is not rolled back).
+struct Unconfirmed {
+    patient: String,
+    beats_sent: u64,
+    answers: u64,
+    results: VecDeque<(u64, pb::TreatmentResult)>,
+}
+
+impl Unconfirmed {
+    fn new(patient: &str) -> Self {
+        Unconfirmed {
+            patient: patient.to_string(),
+            beats_sent: 0,
+            answers: 0,
+            results: VecDeque::new(),
+        }
+    }
+
+    fn sent(&mut self, res: pb::TreatmentResult) {
+        if res.outcome == pb::Outcome::Rejected as i32 {
+            return;
+        }
+        self.results.push_back((self.beats_sent + 1, res));
+        while self.results.len() > MAX_UNCONFIRMED {
+            self.results.pop_front();
+        }
+    }
+
+    fn beat(&mut self) {
+        self.beats_sent += 1;
+    }
+
+    fn answered(&mut self) {
+        self.answers += 1;
+        while self
+            .results
+            .front()
+            .is_some_and(|(mark, _)| *mark <= self.answers)
+        {
+            self.results.pop_front();
+        }
+    }
+}
+
+impl Drop for Unconfirmed {
+    fn drop(&mut self) {
+        for (_, r) in self.results.drain(..) {
+            let outcome = pb::Outcome::try_from(r.outcome).unwrap_or(pb::Outcome::Unspecified);
+            tracing::warn!(treatment = %crate::logged(&r.treatment_id), step = r.step_index, ?outcome, undo_ref = %r.undo_ref,
+                patient = %self.patient, "heals: treatment result may not have reached the healer");
+        }
     }
 }
 
@@ -463,6 +529,7 @@ impl Link {
             rx,
             exec: self.exec.clone(),
         };
+        let mut unconfirmed = Unconfirmed::new(&self.cfg.patient);
 
         loop {
             // Results first, so nothing else can hold them back.
@@ -474,11 +541,13 @@ impl Link {
                         results.lose(Some(res));
                         return Down::Lost(e);
                     }
+                    unconfirmed.sent(res);
                 }
                 () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => self.ack(&a),
+                        healer_message::Body::Heartbeat(_) => unconfirmed.answered(),
                         healer_message::Body::Treatment(req) => {
                             let env = req.envelope.unwrap_or_default();
                             let Ok(permit) = self.slots.clone().try_acquire_owned() else {
@@ -518,6 +587,7 @@ impl Link {
                     if let Err(e) = send(&tx, msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await {
                         return Down::Lost(e);
                     }
+                    unconfirmed.beat();
                     if let Err(e) = self.resend_retries(&tx).await {
                         return Down::Lost(e);
                     }
@@ -947,6 +1017,35 @@ mod tests {
             "a waiting step would still see its session live"
         );
         assert!(results.rx.try_recv().is_err());
+    }
+
+    /// A sent result is forgotten once the healer has answered a heartbeat
+    /// sent after it; one still unconfirmed when the session ends is logged.
+    #[test]
+    fn results_unconfirmed_when_the_session_ends_are_logged() {
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _log =
+            tracing::subscriber::set_default(crate::treat::tests::Warnings(warnings.clone()));
+        let applied = || pb::TreatmentResult {
+            outcome: pb::Outcome::Applied as i32,
+            undo_ref: "u".into(),
+            ..Default::default()
+        };
+        let mut u = Unconfirmed::new("p");
+        u.beat();
+        u.sent(applied()); // before heartbeat 2
+        u.answered(); // the answer to heartbeat 1: not proof
+        assert_eq!(u.results.len(), 1);
+        u.beat();
+        u.answered();
+        assert!(u.results.is_empty());
+        u.sent(applied());
+        u.sent(pb::TreatmentResult {
+            outcome: pb::Outcome::Rejected as i32,
+            ..Default::default()
+        });
+        drop(u);
+        assert_eq!(warnings.load(Ordering::SeqCst), 1);
     }
 
     #[test]

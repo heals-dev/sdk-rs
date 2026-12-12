@@ -593,7 +593,7 @@ fn prune(st: &mut State, now: SystemTime) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::remedy::undo;
 
@@ -651,8 +651,8 @@ mod tests {
         assert!(!st.undo.contains_key(&applied.undo_ref));
     }
 
-    /// Counts warnings, for the log sampling test.
-    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+    /// Counts warnings, for the log tests.
+    pub(crate) struct Warnings(pub(crate) Arc<std::sync::atomic::AtomicUsize>);
 
     impl tracing::Subscriber for Warnings {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {

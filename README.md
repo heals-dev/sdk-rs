@@ -104,7 +104,11 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   as a warning, and rolls an applied step back here at once, with the
   remedy's deadline (the undo is used up), unless the kill switch is on.
   Several such steps of one session are rolled back newest first, so each
-  undo restores the state its apply found.
+  undo restores the state its apply found. A result that was sent but that
+  the healer had not yet confirmed reading when the session ended (the
+  protocol has no acknowledgement for results; the healer's answer to a
+  heartbeat sent after it counts as one) is logged as possibly undelivered,
+  with its undo_ref; it may have arrived, so it is not rolled back.
 - **Params arrive as JSON:** a `serde_json` object; numbers are `f64`.
   Remedies are async; do blocking work with `tokio::task::spawn_blocking`
   (it outlives the deadline: see above).
@@ -167,3 +171,6 @@ Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not publi
   whose result was lost is rolled back here instead (see above); one that
   can't be rolled back (forward-only, or the kill switch on) stays applied,
   and only the log says so.
+- Results have no acknowledgement in the protocol: an applied step whose
+  result was sent but lost in transit stays applied; the log names it
+  (see above).
