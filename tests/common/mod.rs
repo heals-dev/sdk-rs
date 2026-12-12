@@ -41,6 +41,9 @@ pub enum WelcomeMode {
     Big,
     /// A proper Welcome, then nothing at all: no acks, no heartbeats.
     Silent,
+    /// A proper Welcome, then the stream is never read again, so the
+    /// probe's sends stall once the HTTP/2 window is full.
+    Stall,
 }
 
 thread_local! {
@@ -113,6 +116,12 @@ impl probe_link_server::ProbeLink for FakeHealer {
                                 body: Some(healer_message::Body::Welcome(w)),
                             }))
                             .await;
+                        if mode == WelcomeMode::Stall {
+                            // Holds the stream (and its sender) without
+                            // reading it, until the probe drops it.
+                            let _ = tx.closed().await;
+                            break;
+                        }
                         if mode == WelcomeMode::Huge || mode == WelcomeMode::Big {
                             let size = if mode == WelcomeMode::Big {
                                 100 << 10

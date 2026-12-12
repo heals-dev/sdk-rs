@@ -745,7 +745,33 @@ impl Link {
         // Treatments are admitted only for this session (protocol 1.3).
         let session = welcome.session_id.clone();
         self.lock().acks = acknowledges(&welcome.protocol_version);
-        if let Err(e) = self.resend_pending(&tx).await {
+        // The age plus the grace bounds everything from here, a resend or a
+        // flush that the peer drags out send by send included: the loop's
+        // own checks run only between them.
+        let deadline = tokio::time::Instant::now()
+            + self
+                .cfg
+                .max_session_age
+                .saturating_add(self.cfg.session_grace);
+        let served = self.serve(&tx, &mut inbound, &welcome, &session);
+        match tokio::time::timeout_at(deadline, served).await {
+            Ok(down) => down,
+            Err(_) => {
+                tracing::warn!(patient = %self.cfg.patient, "heals: session past its age with steps still in flight; ending it");
+                Down::Aged
+            }
+        }
+    }
+
+    /// The session from its Welcome on, until it ends.
+    async fn serve(
+        self: &Arc<Self>,
+        tx: &Tx,
+        inbound: &mut tonic::Streaming<pb::HealerMessage>,
+        welcome: &pb::Welcome,
+        session: &str,
+    ) -> Down {
+        if let Err(e) = self.resend_pending(tx).await {
             return Down::Lost(e);
         }
         let max_batch = if welcome.max_batch_size == 0 {
@@ -758,6 +784,9 @@ impl Link {
             tokio::time::Instant::now() + self.cfg.flush_every,
             self.cfg.flush_every,
         );
+        // A flush that took longer than the interval isn't followed by a
+        // burst of them.
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + hb, hb);
         // The healer answers every heartbeat: silence for IDLE_HEARTBEATS
         // intervals means a peer that is gone (or a path that drops packets),
@@ -776,10 +805,6 @@ impl Link {
         let aged = tokio::time::sleep(age.saturating_sub(Duration::from_millis(jitter)));
         tokio::pin!(aged);
         let mut old = false;
-        // Set once the session is past its age: then it ends at the latest
-        // when this fires, whatever is in flight.
-        let hard = tokio::time::sleep(Duration::MAX / 2);
-        tokio::pin!(hard);
 
         loop {
             // Past its age, the session ends once nothing of it is in
@@ -798,18 +823,19 @@ impl Link {
                 biased;
                 Some(res) = results.rx.recv() => {
                     // Not in the stream's queue: it never reached the healer.
-                    if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(res.clone()))).await {
+                    if let Err(e) = send(tx, msg(probe_message::Body::TreatmentResult(res.clone()))).await {
                         results.lose(Some(res));
                         return Down::Lost(e);
                     }
                     unconfirmed.sent(res);
                 }
                 () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
+                () = &mut aged, if !old => old = true,
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
                     Ok(Some(_)) if !self.inbound_counted() => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => {
-                            if self.ack(&a) && let Err(e) = self.resend_retries(&tx).await {
+                            if self.ack(&a) && let Err(e) = self.resend_retries(tx).await {
                                 return Down::Lost(e);
                             }
                         }
@@ -822,12 +848,12 @@ impl Link {
                                     tracing::warn!(patient = %self.cfg.patient, max = MAX_TREATMENTS, refused = n, "heals: treatment refused: too many in flight");
                                 }
                                 let busy = crate::treat::rejected(&env, None, crate::admission::Reason::RateLimited);
-                                if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(busy))).await {
+                                if let Err(e) = send(tx, msg(probe_message::Body::TreatmentResult(busy))).await {
                                     return Down::Lost(e);
                                 }
                                 continue;
                             };
-                            let (exec, patient, session, rtx, left) = (self.exec.clone(), self.cfg.patient.clone(), session.clone(), results_tx.clone(), results.left.clone());
+                            let (exec, patient, session, rtx, left) = (self.exec.clone(), self.cfg.patient.clone(), session.to_string(), results_tx.clone(), results.left.clone());
                             // When the session ends its receiver is closed, so
                             // this send fails at once instead of waiting, and a
                             // step still queued then is refused, not run. The
@@ -848,26 +874,18 @@ impl Link {
                 },
                 _ = beat.tick() => {
                     let at = Some(std::time::SystemTime::now().into());
-                    if let Err(e) = send(&tx, msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await {
+                    if let Err(e) = send(tx, msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await {
                         return Down::Lost(e);
                     }
                     unconfirmed.beat();
-                    if let Err(e) = self.resend_retries(&tx).await {
+                    if let Err(e) = self.resend_retries(tx).await {
                         return Down::Lost(e);
                     }
                 }
                 _ = flush.tick() => {
-                    if let Err(e) = self.flush(&tx, max_batch).await {
+                    if let Err(e) = self.flush(tx, max_batch).await {
                         return Down::Lost(e);
                     }
-                }
-                () = &mut aged, if !old => {
-                    old = true;
-                    hard.as_mut().reset(tokio::time::Instant::now() + self.cfg.session_grace);
-                }
-                () = &mut hard, if old => {
-                    tracing::warn!(patient = %self.cfg.patient, "heals: session past its age with steps still in flight; ending it");
-                    return Down::Aged;
                 }
             }
         }

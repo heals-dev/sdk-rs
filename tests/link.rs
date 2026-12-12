@@ -1085,3 +1085,29 @@ async fn a_hung_step_holds_a_session_past_its_age_only_for_the_grace() {
     hello_within(&mut h, 8).await;
     h.stop().await;
 }
+
+/// A peer that stops reading, so every send of a flush waits for window it
+/// may open just in time, can't hold a session past its age and grace: the
+/// bound covers the flush, not only the loop between flushes.
+#[tokio::test]
+async fn a_stalled_flush_doesnt_hold_a_session_past_its_age() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Stall;
+    let mut cfg = config(h.addr);
+    cfg.max_session_age = Duration::from_millis(300);
+    cfg.session_grace = Duration::from_millis(300);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Normal;
+    // Far more than the HTTP/2 window: the first flush stalls.
+    let blob = "x".repeat(60 << 10);
+    for _ in 0..200 {
+        probe
+            .signal(Signal::new("crash", "cache").data("blob", blob.clone()))
+            .unwrap();
+    }
+    // Well within the 10 s a single stalled send may take.
+    hello_within(&mut h, 4).await;
+    h.stop().await;
+}
