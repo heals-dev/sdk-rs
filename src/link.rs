@@ -92,6 +92,18 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// healer (it answers every heartbeat) before the session counts as lost.
 pub const IDLE_HEARTBEATS: u32 = 3;
 
+/// The longest heartbeat interval the probe takes from a Welcome. The
+/// interval also sets how long the healer may stay silent
+/// ([`IDLE_HEARTBEATS`] of them), so it is bounded here, not by the peer
+/// that check is about.
+pub const MAX_HEARTBEAT: Duration = Duration::from_secs(60);
+
+/// The heartbeat interval for a Welcome's `heartbeat_seconds`: at least
+/// one second, at most [`MAX_HEARTBEAT`].
+fn heartbeat(seconds: u32) -> Duration {
+    Duration::from_secs(u64::from(seconds.max(1))).min(MAX_HEARTBEAT)
+}
+
 /// How many messages the healer may send in a minute of one session. A
 /// healer sends a Welcome, an answer to each heartbeat, an ack for each
 /// batch and the steps it signs: far fewer. Past it the session ends and the
@@ -647,7 +659,7 @@ impl Link {
         } else {
             welcome.max_batch_size as usize
         };
-        let hb = Duration::from_secs(u64::from(welcome.heartbeat_seconds.max(1)));
+        let hb = heartbeat(welcome.heartbeat_seconds);
         let mut flush = tokio::time::interval_at(
             tokio::time::Instant::now() + self.cfg.flush_every,
             self.cfg.flush_every,
@@ -1143,6 +1155,15 @@ mod tests {
         assert!(size <= MAX_BATCH_BYTES && !first.is_empty() && first.len() < 20);
         let rest = take(&mut st, 500);
         assert_eq!(first.len() + rest.len(), 20);
+    }
+
+    /// The healer's Welcome can't stretch the heartbeat, and with it the
+    /// silence the probe waits out, past MAX_HEARTBEAT.
+    #[test]
+    fn the_heartbeat_interval_is_bounded() {
+        assert_eq!(heartbeat(0), Duration::from_secs(1));
+        assert_eq!(heartbeat(15), Duration::from_secs(15));
+        assert_eq!(heartbeat(u32::MAX), MAX_HEARTBEAT);
     }
 
     #[test]

@@ -26,8 +26,8 @@ use std::time::Duration;
 pub use error::Error;
 pub use link::{
     CONNECT_TIMEOUT, IDLE_HEARTBEATS, MAX_BATCH_BYTES, MAX_BATCH_SENDS,
-    MAX_HEALER_MESSAGES_PER_MINUTE, MAX_RECV_BYTES, MAX_SIGNAL_BYTES, MAX_TREATMENTS,
-    PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
+    MAX_HEALER_MESSAGES_PER_MINUTE, MAX_HEARTBEAT, MAX_RECV_BYTES, MAX_SIGNAL_BYTES,
+    MAX_TREATMENTS, PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
 };
 pub use remedy::{BlastRadius, BoxError, Domain, Params, Remedy, Reversibility, Undo, undo};
 pub use signal::{MAX_DATA_DEPTH, Severity, Signal};
