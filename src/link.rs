@@ -828,17 +828,24 @@ async fn send_within(tx: &Tx, m: pb::ProbeMessage, wait: Duration) -> Result<(),
     }
 }
 
+/// Room kept in a batch for its own fields (dropped, batch_id) and the
+/// ProbeMessage around it, each a tag, a length or a varint of at most 10
+/// bytes.
+const BATCH_FRAMING: usize = 32;
+
 /// The next batch, decoded: at most `max_batch` signals and
-/// [`MAX_BATCH_BYTES`] encoded. A signal over [`MAX_SIGNAL_BYTES`] (or one
+/// [`MAX_BATCH_BYTES`] as sent, framing included (each signal's tag and
+/// length, and [`BATCH_FRAMING`]). A signal over [`MAX_SIGNAL_BYTES`] (or one
 /// that doesn't decode) is dropped and counted.
 fn take(st: &mut State, max_batch: usize) -> Vec<pb::Signal> {
     let mut batch = Vec::new();
-    let mut size = 0;
+    let mut size = BATCH_FRAMING;
     while batch.len() < max_batch {
         let Some(n) = st.buf.front().map(Vec::len) else {
             break;
         };
-        if !batch.is_empty() && n <= MAX_SIGNAL_BYTES && size + n > MAX_BATCH_BYTES {
+        let framed = 1 + prost::encoding::encoded_len_varint(n as u64) + n;
+        if !batch.is_empty() && n <= MAX_SIGNAL_BYTES && size + framed > MAX_BATCH_BYTES {
             break;
         }
         let Some(bytes) = st.buf.pop_front() else {
@@ -847,7 +854,7 @@ fn take(st: &mut State, max_batch: usize) -> Vec<pb::Signal> {
         match pb::Signal::decode(bytes.as_slice()) {
             Ok(s) if n <= MAX_SIGNAL_BYTES => {
                 batch.push(s);
-                size += n;
+                size += framed;
             }
             _ => st.dropped += 1,
         }
@@ -1219,6 +1226,28 @@ mod tests {
         let p = &st.pending[&1];
         assert!(p.encoded.len() <= size + 16);
         assert_eq!(p.batch(), sent);
+    }
+
+    /// A full batch stays within MAX_BATCH_BYTES as sent: each signal's tag
+    /// and length, the batch's own fields and the ProbeMessage around it
+    /// count too.
+    #[test]
+    fn a_full_batch_is_at_most_max_batch_bytes_as_sent() {
+        let l = link(1000);
+        let mut s = signal();
+        s.subject = "x".repeat(2100 - s.encoded_len() - 3);
+        assert_eq!(s.encoded_len(), 2100);
+        for _ in 0..600 {
+            l.enqueue(s.clone());
+        }
+        let signals = take(&mut l.lock(), 1000);
+        assert!(signals.len() > 400, "{}", signals.len());
+        let m = msg(probe_message::Body::Signals(pb::SignalBatch {
+            signals,
+            dropped: u64::MAX,
+            batch_id: u64::MAX,
+        }));
+        assert!(m.encoded_len() <= MAX_BATCH_BYTES, "{}", m.encoded_len());
     }
 
     #[test]
