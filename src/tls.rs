@@ -11,7 +11,8 @@
 //!
 //! With [`client_tls_with_crl`] the healer's certificate is also checked
 //! against a certificate revocation list from its CA, read again at every
-//! handshake, so a CRL file kept up to date takes effect without a restart.
+//! handshake (sessions are never resumed, so every connection is a full
+//! handshake), so a CRL file kept up to date takes effect without a restart.
 //! A CRL that can't be read, isn't from the CA, or is past its next update
 //! fails the handshake: a revoked healer is never trusted for want of a
 //! fresh list.
@@ -173,6 +174,10 @@ fn build(
         .with_client_auth_cert(certs, key)
         .map_err(|e| tls_err("client certificate", &e))?;
     config.alpn_protocols = vec![b"h2".to_vec()];
+    // Every connection is a full handshake: a resumed one skips the
+    // certificate checks (chain, identity, expiry and the CRL), so a
+    // healer revoked since its first handshake could reconnect on a ticket.
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(Tls {
         config: Arc::new(config),
         server_name: None,

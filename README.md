@@ -156,7 +156,8 @@ Revocation: `client_tls` alone has none, so a healer certificate revoked
 but not expired is still trusted. `client_tls_with_crl(cert, key, ca,
 HEALER_ID, "healer.crl")` also checks the healer's certificate against a
 certificate revocation list (PEM or DER) signed by its CA. The file is read
-again at every handshake, so replacing it takes effect at the next
+again at every handshake, and every connection is a full handshake (TLS
+sessions are never resumed), so replacing it takes effect at the next
 connection; a CRL that can't be read, is from another CA, or is past its
 next update refuses the connection (keep it refreshed before then).
 

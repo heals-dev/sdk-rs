@@ -382,6 +382,38 @@ async fn a_revoked_healer_is_refused() {
     assert!(!connects_with(&p, tls).await, "a revoked healer");
 }
 
+/// Whether a probe with `tls` gets ready against the healer at `addr`; it
+/// is stopped after.
+async fn ready_at(addr: std::net::SocketAddr, tls: heals::Tls) -> bool {
+    let mut cfg = Config::new("inventory", addr.to_string());
+    cfg.tls = Some(tls);
+    cfg.min_backoff = Duration::from_millis(20);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    let ready = becomes_ready(&probe, Duration::from_millis(800)).await;
+    probe.stop();
+    ready
+}
+
+/// A reconnect never resumes an earlier TLS session: a resumed handshake
+/// skips the certificate checks, the CRL among them, so the same healer
+/// (which issues session tickets) and the same settings must refuse the
+/// certificate once the CRL lists it.
+#[tokio::test]
+async fn a_reconnect_does_not_resume_past_a_revocation() {
+    let p = pki();
+    let file = p.dir.path().join("healer.crl");
+    std::fs::write(&file, crl(&p.issuer, 0, 2099).pem().unwrap()).unwrap();
+    let tls = tls_with_crl(&p, &file);
+    let (addr, _got) = tls_healer(&p).await;
+    assert!(ready_at(addr, tls.clone()).await, "an unrevoked healer");
+    std::fs::write(&file, crl(&p.issuer, HEALER_SERIAL, 2099).pem().unwrap()).unwrap();
+    assert!(
+        !ready_at(addr, tls).await,
+        "a revoked healer, on a resumed session"
+    );
+}
+
 /// A CRL past its next update, from another CA, or gone refuses the
 /// healer: revocation fails closed.
 #[tokio::test]
