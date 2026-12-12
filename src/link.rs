@@ -19,7 +19,7 @@
 //! session ends before it is sent can't reach the healer on another session
 //! (it takes a result only on the session the step was issued for): the
 //! executor logs it and rolls an applied step back here
-//! ([`Executor::undelivered`]). A result that was sent, but that the healer
+//! ([`Executor::undelivered_all`]). A result that was sent, but that the healer
 //! had not confirmed reading when the session ended (see [`Unconfirmed`]), is
 //! logged as possibly undelivered and not rolled back.
 //!
@@ -211,23 +211,85 @@ impl Pending {
 
 /// The session's treatment results waiting to go out. However the session
 /// ends (an error, or the link task aborted), the results still here are
-/// handed to the executor as undelivered, and later sends fail at once.
+/// handed on as undelivered (see [`Leftover`]), and later sends fail at once.
 struct Results {
     rx: mpsc::Receiver<pb::TreatmentResult>,
-    exec: Arc<Executor>,
+    left: Arc<Leftover>,
 }
 
 impl Results {
+    fn new(rx: mpsc::Receiver<pb::TreatmentResult>, exec: Arc<Executor>) -> Self {
+        Results {
+            rx,
+            left: Arc::new(Leftover {
+                exec,
+                held: Mutex::new(Held::default()),
+            }),
+        }
+    }
+
     /// The session is lost: the receiver is closed first, so a step still
     /// waiting for the executor sees its session gone and is refused, never
     /// run; then `first` (a result whose send failed) and every result still
-    /// queued go to the executor as undelivered, in one task (rolled back
-    /// newest first), which the link does not wait for.
+    /// queued are left over.
     fn lose(&mut self, first: Option<pb::TreatmentResult>) {
         self.rx.close();
-        let mut left: Vec<_> = first.into_iter().collect();
+        let mut held = self.left.lock();
+        held.results.extend(first);
         while let Ok(res) = self.rx.try_recv() {
-            left.push(res);
+            held.results.push(res);
+        }
+    }
+}
+
+impl Drop for Results {
+    fn drop(&mut self) {
+        self.lose(None);
+        // A send that already had its slot may still land: the receiver is
+        // drained once more when the last step is done.
+        let (_, closed) = mpsc::channel(1);
+        self.left.lock().rx = Some(std::mem::replace(&mut self.rx, closed));
+    }
+}
+
+/// The results a lost session left over. The session and each of its steps
+/// still running hold it, and the last to let go hands them all to the
+/// executor as undelivered in one call (rolled back newest first), which the
+/// link does not wait for. So a step that was running when the session
+/// ended is rolled back before the older ones queued behind it, not after.
+struct Leftover {
+    exec: Arc<Executor>,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    results: Vec<pb::TreatmentResult>,
+    rx: Option<mpsc::Receiver<pb::TreatmentResult>>,
+}
+
+impl Leftover {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A step's result, sent to the session's results unless they are
+    /// closed: then it is left over.
+    async fn deliver(&self, rtx: &mpsc::Sender<pb::TreatmentResult>, res: pb::TreatmentResult) {
+        if let Err(mpsc::error::SendError(res)) = rtx.send(res).await {
+            self.lock().results.push(res);
+        }
+    }
+}
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        let held = self.held.get_mut().unwrap_or_else(|p| p.into_inner());
+        let mut left = std::mem::take(&mut held.results);
+        if let Some(rx) = held.rx.as_mut() {
+            while let Ok(res) = rx.try_recv() {
+                left.push(res);
+            }
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
@@ -236,12 +298,6 @@ impl Results {
             let exec = self.exec.clone();
             rt.spawn(async move { exec.undelivered_all(left).await });
         }
-    }
-}
-
-impl Drop for Results {
-    fn drop(&mut self) {
-        self.lose(None);
     }
 }
 
@@ -544,10 +600,7 @@ impl Link {
         tokio::pin!(silence);
         // Results go out through this loop: one writer for the stream.
         let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
-        let mut results = Results {
-            rx,
-            exec: self.exec.clone(),
-        };
+        let mut results = Results::new(rx, self.exec.clone());
         let mut unconfirmed = Unconfirmed::new(&self.cfg.patient);
 
         loop {
@@ -580,7 +633,7 @@ impl Link {
                                 }
                                 continue;
                             };
-                            let (exec, patient, session, rtx) = (self.exec.clone(), self.cfg.patient.clone(), session.clone(), results_tx.clone());
+                            let (exec, patient, session, rtx, left) = (self.exec.clone(), self.cfg.patient.clone(), session.clone(), results_tx.clone(), results.left.clone());
                             // When the session ends its receiver is closed, so
                             // this send fails at once instead of waiting, and a
                             // step still queued then is refused, not run. The
@@ -589,9 +642,7 @@ impl Link {
                             // go out are bounded too.
                             tokio::spawn(async move {
                                 let res = exec.handle(&patient, &session, &env, || !rtx.is_closed()).await;
-                                if let Err(mpsc::error::SendError(res)) = rtx.send(res).await {
-                                    exec.undelivered(res).await;
-                                }
+                                left.deliver(&rtx, res).await;
                                 drop(permit);
                             });
                         }
@@ -1110,10 +1161,7 @@ mod tests {
     async fn a_lost_session_closes_its_results_first() {
         let l = link(10);
         let (rtx, rx) = mpsc::channel(8);
-        let mut results = Results {
-            rx,
-            exec: l.exec.clone(),
-        };
+        let mut results = Results::new(rx, l.exec.clone());
         rtx.send(pb::TreatmentResult::default()).await.unwrap();
         assert!(!rtx.is_closed());
         results.lose(Some(pb::TreatmentResult::default()));
@@ -1122,6 +1170,57 @@ mod tests {
             "a waiting step would still see its session live"
         );
         assert!(results.rx.try_recv().is_err());
+    }
+
+    /// A step still running when its session is lost is handed on with the
+    /// results queued before it, in one call: the newest is rolled back
+    /// first, so the older step's effect doesn't come back.
+    #[tokio::test]
+    async fn a_step_running_when_the_session_is_lost_is_rolled_back_first() {
+        let (restored, mut rolled) = mpsc::unbounded_channel();
+        let (exec, state) = crate::treat::tests::setter(restored);
+        let exec = Arc::new(exec);
+        let a = crate::treat::tests::set(&exec, 1).await;
+        let b = crate::treat::tests::set(&exec, 2).await;
+        let (rtx, rx) = mpsc::channel(8);
+        let mut results = Results::new(rx, exec.clone());
+        // A's result is queued; B is still running, and holds the executor.
+        rtx.send(a).await.unwrap();
+        let running = results.left.clone();
+        let b_runs = crate::treat::tests::hold(&exec).await;
+        results.lose(None);
+        drop(results);
+        // Whatever was handed on meanwhile waits for the executor.
+        tokio::task::yield_now().await;
+        assert!(rolled.try_recv().is_err());
+        // B finishes after its session is gone.
+        drop(b_runs);
+        running.deliver(&rtx, b).await;
+        drop(running);
+        let first = tokio::time::timeout(Duration::from_secs(5), rolled.recv()).await;
+        let second = tokio::time::timeout(Duration::from_secs(5), rolled.recv()).await;
+        assert_eq!((first.unwrap(), second.unwrap()), (Some(1), Some(0)));
+        assert_eq!(state.load(Ordering::SeqCst), 0, "A's effect came back");
+    }
+
+    /// A result whose send had its slot before the session was lost, and
+    /// lands only after the drain, is still handed on.
+    #[tokio::test]
+    async fn a_result_landing_after_the_drain_is_still_handed_on() {
+        let (restored, mut rolled) = mpsc::unbounded_channel();
+        let (exec, _state) = crate::treat::tests::setter(restored);
+        let exec = Arc::new(exec);
+        let a = crate::treat::tests::set(&exec, 1).await;
+        let (rtx, rx) = mpsc::channel(8);
+        let mut results = Results::new(rx, exec.clone());
+        let running = results.left.clone();
+        let permit = rtx.reserve().await.unwrap();
+        results.lose(None);
+        drop(results);
+        permit.send(a);
+        drop(running);
+        let undone = tokio::time::timeout(Duration::from_secs(5), rolled.recv()).await;
+        assert_eq!(undone.unwrap(), Some(0), "a landed result was lost");
     }
 
     /// A sent result is forgotten once the healer has answered a heartbeat

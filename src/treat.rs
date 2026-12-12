@@ -22,7 +22,7 @@
 //!
 //! A step whose result can't reach the healer (its session ended while it
 //! ran) is logged with its outcome and undo_ref, and an applied one is
-//! rolled back here at once (see [`Executor::undelivered`]).
+//! rolled back here at once (see [`Executor::undelivered_all`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -288,14 +288,11 @@ impl Executor {
     /// used up), since the healer can't roll back what it never heard of.
     /// Not with the kill switch on. A step refused before it ran is only
     /// logged at debug.
-    pub(crate) async fn undelivered(&self, res: TreatmentResult) {
-        self.undelivered_all(vec![res]).await;
-    }
-
-    /// [`Executor::undelivered`] for all the results a session hands on at
-    /// once. Their rollbacks run under one hold of the lock, newest apply
-    /// first: an undo restores the state its apply found, so undoing an
-    /// older step first would let a newer undo bring its effect back.
+    ///
+    /// A session hands on all its results at once. Their rollbacks run
+    /// under one hold of the lock, newest apply first: an undo restores the
+    /// state its apply found, so undoing an older step first would let a
+    /// newer undo bring its effect back.
     pub(crate) async fn undelivered_all(&self, results: Vec<TreatmentResult>) {
         let mut todo = Vec::new();
         for res in results {
@@ -786,7 +783,7 @@ pub(crate) mod tests {
 
         // Undelivered while it still runs: rolled back as it lands.
         let res = run().await;
-        exec.undelivered(res.clone()).await;
+        exec.undelivered_all(vec![res.clone()]).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert_eq!(
             count.load(Ordering::SeqCst),
@@ -845,6 +842,59 @@ pub(crate) mod tests {
             0,
             "an older step's effect came back"
         );
+    }
+
+    /// An executor whose "set" remedy sets a value (its undo: the value it
+    /// found) and whose rollback restores it, sending each restored value on
+    /// `restored`.
+    pub(crate) fn setter(
+        restored: tokio::sync::mpsc::UnboundedSender<i64>,
+    ) -> (Executor, Arc<std::sync::atomic::AtomicI64>) {
+        let state = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (s1, s2) = (state.clone(), state.clone());
+        let set = Remedy::new("set", "d")
+            .apply(move |p: Params| {
+                let s = s1.clone();
+                async move {
+                    let to = p["to"].as_i64().unwrap();
+                    Ok(undo(s.swap(to, Ordering::SeqCst)))
+                }
+            })
+            .rollback(move |u| {
+                let (s, restored) = (s2.clone(), restored.clone());
+                async move {
+                    let v = *u.downcast_ref::<i64>().unwrap();
+                    s.store(v, Ordering::SeqCst);
+                    let _ = restored.send(v);
+                    Ok(())
+                }
+            });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("set".to_string(), set)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        (exec, state)
+    }
+
+    /// Holds the executor as a running step does, until dropped.
+    pub(crate) async fn hold(exec: &Executor) -> Box<dyn Send> {
+        Box::new(exec.state.clone().lock_owned().await)
+    }
+
+    /// Runs the "set" remedy of [`setter`] to `to`; its result.
+    pub(crate) async fn set(exec: &Executor, to: i64) -> TreatmentResult {
+        let step = TreatmentStep {
+            remedy: "set".into(),
+            ..apply()
+        };
+        let mut st = exec.state.lock().await;
+        let p = serde_json::json!({ "to": to }).as_object().unwrap().clone();
+        exec.run(&mut st, &step, p).await
     }
 
     /// An error whose Display panics.
@@ -918,11 +968,11 @@ pub(crate) mod tests {
             exec.run(&mut st, &apply(), Params::default()).await
         };
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        exec.undelivered(applied.clone()).await;
+        exec.undelivered_all(vec![applied.clone()]).await;
         assert_eq!(count.load(Ordering::SeqCst), 0);
         assert!(!exec.state.lock().await.undo.contains_key(&applied.undo_ref));
         // Once only: the undo is used up.
-        exec.undelivered(applied).await;
+        exec.undelivered_all(vec![applied]).await;
         assert_eq!(count.load(Ordering::SeqCst), 0);
 
         kill.store(true, Ordering::SeqCst);
@@ -930,7 +980,7 @@ pub(crate) mod tests {
             let mut st = exec.state.lock().await;
             exec.run(&mut st, &apply(), Params::default()).await
         };
-        exec.undelivered(applied).await;
+        exec.undelivered_all(vec![applied]).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
@@ -963,7 +1013,7 @@ pub(crate) mod tests {
         let applied = exec.run(&mut st, &apply(), Params::default()).await;
         // A step holds the lock while the undelivered result waits for it.
         let e = exec.clone();
-        let waiting = tokio::spawn(async move { e.undelivered(applied).await });
+        let waiting = tokio::spawn(async move { e.undelivered_all(vec![applied]).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         kill.store(true, Ordering::SeqCst);
         drop(st);
