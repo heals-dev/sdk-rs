@@ -9,7 +9,7 @@ homepage = "https://heals.dev"
 readme = "README.md"
 keywords = ["self-healing", "sre", "remediation", "kubernetes", "grpc"]
 categories = ["development-tools", "network-programming"]
-# Not published yet; the licence is still being decided.
+license = "Apache-2.0"
 publish = false
 
 [dependencies]
