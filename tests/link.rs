@@ -905,6 +905,49 @@ async fn a_silent_healer_ends_the_session() {
     h.stop().await;
 }
 
+/// A backlog that takes many heartbeat intervals to send (a healer that
+/// reads slowly) doesn't end a live session: the loop sends one batch per
+/// turn, and reads the healer's answers and sends heartbeats between them.
+#[tokio::test]
+async fn a_long_flush_to_a_slow_healer_keeps_the_session() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Slow;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    ready(&probe).await;
+    // 30 batches of 10 signals of 40 KiB, each read 300 ms after the last:
+    // about 9 s, three times the 3 s silence check.
+    let n = 300;
+    for i in 0..n {
+        probe
+            .signal(Signal::new("crash", "cache").subject(format!("{i}:{}", "x".repeat(40 << 10))))
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let (mut signals, mut hellos) = (0, 0);
+    while signals < n {
+        let left = Duration::from_secs(40).saturating_sub(started.elapsed());
+        match tokio::time::timeout(left, h.got.recv()).await {
+            Ok(Some(pb::ProbeMessage {
+                body: Some(probe_message::Body::Signals(b)),
+            })) => signals += b.signals.len(),
+            Ok(Some(pb::ProbeMessage {
+                body: Some(probe_message::Body::Hello(_)),
+            })) => hellos += 1,
+            Ok(Some(_)) => {}
+            _ => panic!("{signals} of {n} signals after {:?}", started.elapsed()),
+        }
+    }
+    assert!(
+        started.elapsed() > Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(hellos, 0, "the session ended during the flush");
+    h.stop().await;
+}
+
 /// A healer that floods the session (more than
 /// MAX_HEALER_MESSAGES_PER_MINUTE messages in a minute) ends it, and the
 /// probe waits the longest backoff before it connects again.

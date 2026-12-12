@@ -384,6 +384,10 @@ impl Pending {
 /// handed on as undelivered (see [`Leftover`]), and later sends fail at once.
 struct Results {
     rx: mpsc::Receiver<pb::TreatmentResult>,
+    /// The result being sent: out of `rx`, not yet in the stream's queue.
+    /// Held here, not in a local, so a session cut during its send (its
+    /// deadline, or the link task aborted) hands it on too.
+    sending: Option<pb::TreatmentResult>,
     left: Arc<Leftover>,
 }
 
@@ -391,6 +395,7 @@ impl Results {
     fn new(rx: mpsc::Receiver<pb::TreatmentResult>, exec: Arc<Executor>) -> Self {
         Results {
             rx,
+            sending: None,
             left: Arc::new(Leftover {
                 exec,
                 held: Mutex::new(Held::default()),
@@ -400,12 +405,12 @@ impl Results {
 
     /// The session is lost: the receiver is closed first, so a step still
     /// waiting for the executor sees its session gone and is refused, never
-    /// run; then `first` (a result whose send failed) and every result still
-    /// queued are left over.
-    fn lose(&mut self, first: Option<pb::TreatmentResult>) {
+    /// run; then the result being sent (its send failed, or was cut off) and
+    /// every result still queued are left over.
+    fn lose(&mut self) {
         self.rx.close();
         let mut held = self.left.lock();
-        held.results.extend(first);
+        held.results.extend(self.sending.take());
         while let Ok(res) = self.rx.try_recv() {
             held.results.push(res);
         }
@@ -414,7 +419,7 @@ impl Results {
 
 impl Drop for Results {
     fn drop(&mut self) {
-        self.lose(None);
+        self.lose();
         // A send that already had its slot may still land: the receiver is
         // drained once more when the last step is done.
         let (_, closed) = mpsc::channel(1);
@@ -838,6 +843,10 @@ impl Link {
         let aged = tokio::time::sleep(age.saturating_sub(Duration::from_millis(jitter)));
         tokio::pin!(aged);
         let mut old = false;
+        // Pending batches to send again, one per turn, each charged as it
+        // goes; and the signals the current flush may still send.
+        let mut due: BTreeSet<u64> = BTreeSet::new();
+        let mut flushing: Option<usize> = None;
 
         loop {
             // Past its age, the session ends once nothing of it is in
@@ -855,21 +864,18 @@ impl Link {
             tokio::select! {
                 biased;
                 Some(res) = results.rx.recv() => {
-                    // Not in the stream's queue: it never reached the healer.
-                    if let Err(e) = send(tx, msg(probe_message::Body::TreatmentResult(res.clone()))).await {
-                        results.lose(Some(res));
+                    if let Err(e) = send_result(tx, &mut results, res, &mut unconfirmed).await {
                         return Down::Lost(e);
                     }
-                    unconfirmed.sent(res);
                 }
-                () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
-                () = &mut aged, if !old => old = true,
+                // Before the silence check: messages that came while the
+                // loop sent are read first, so a long send isn't silence.
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
                     Ok(Some(_)) if !self.inbound_counted() => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => {
-                            if self.ack(&a) && let Err(e) = self.resend_retries(tx).await {
-                                return Down::Lost(e);
+                            if self.ack(&a) {
+                                due.extend(self.retries());
                             }
                         }
                         healer_message::Body::Heartbeat(_) => unconfirmed.answered(),
@@ -905,18 +911,40 @@ impl Link {
                     Ok(None) => return Down::Lost("healer closed the stream".into()),
                     Err(e) => return Down::Lost(e.to_string()),
                 },
+                () = &mut silence => return Down::Lost(format!("nothing from the healer for {idle:?}")),
+                () = &mut aged, if !old => old = true,
                 _ = beat.tick() => {
                     let at = Some(std::time::SystemTime::now().into());
                     if let Err(e) = send(tx, msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await {
                         return Down::Lost(e);
                     }
                     unconfirmed.beat();
-                    if let Err(e) = self.resend_retries(tx).await {
-                        return Down::Lost(e);
-                    }
+                    due.extend(self.retries());
                 }
                 _ = flush.tick() => {
-                    if let Err(e) = self.flush(tx, max_batch).await {
+                    let mut budget = self.lock().buf.len();
+                    match self.flush_one(tx, max_batch, &mut budget).await {
+                        Ok(more) => flushing = more.then_some(budget),
+                        Err(e) => return Down::Lost(e),
+                    }
+                }
+                // One batch per turn, last: results, the healer's messages
+                // and heartbeats go between the batches of a long backlog.
+                () = std::future::ready(()), if !due.is_empty() || flushing.is_some() => {
+                    let sent = match (due.pop_first(), flushing.as_mut()) {
+                        (Some(id), _) => self.send_retry(tx, id).await,
+                        (None, Some(budget)) => match self.flush_one(tx, max_batch, budget).await {
+                            Ok(more) => {
+                                if !more {
+                                    flushing = None;
+                                }
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
+                        (None, None) => Ok(()),
+                    };
+                    if let Err(e) = sent {
                         return Down::Lost(e);
                     }
                 }
@@ -939,44 +967,55 @@ impl Link {
     /// batches wait for an ack it sends none: the signals wait in the
     /// buffer, where a flood drops its own (see [`Buffer`]), instead of
     /// pushing the oldest pending batch out, whatever incident it holds.
+    /// The session loop sends it a batch per turn ([`Link::flush_one`]).
+    #[cfg(test)]
     async fn flush(&self, tx: &Tx, max_batch: usize) -> Result<(), String> {
         let mut budget = self.lock().buf.len();
-        loop {
-            let (signals, dropped) = {
-                let mut st = self.lock();
-                if st.acks && st.pending.len() >= self.cfg.max_pending {
-                    return Ok(());
-                }
-                let before = st.buf.len();
-                let signals = take(&mut st, max_batch.min(budget));
-                budget -= before - st.buf.len();
-                (signals, std::mem::take(&mut st.dropped))
-            };
-            if signals.is_empty() && dropped == 0 {
-                return Ok(());
+        while self.flush_one(tx, max_batch, &mut budget).await? {}
+        Ok(())
+    }
+
+    /// One batch of a flush: at most `budget` signals (the buffer's length
+    /// when the flush started), less those it took. Whether the flush has
+    /// more to send.
+    async fn flush_one(
+        &self,
+        tx: &Tx,
+        max_batch: usize,
+        budget: &mut usize,
+    ) -> Result<bool, String> {
+        let (signals, dropped) = {
+            let mut st = self.lock();
+            if st.acks && st.pending.len() >= self.cfg.max_pending {
+                return Ok(false);
             }
-            let count = signals.len() as u64;
-            let mut batch = pb::SignalBatch {
-                signals,
-                dropped,
-                batch_id: 0,
-            };
-            let (kept, gone) = self.keep(&mut batch);
-            if let Some(gone) = gone {
-                self.gave_up(gone, "heals: no ack for batch; signals dropped");
-            }
-            if let Err(back) = send_back(tx, msg(probe_message::Body::Signals(batch))).await {
-                let (e, back) = *back;
-                if let (false, Some(probe_message::Body::Signals(batch))) = (kept, back.body) {
-                    self.put_back(batch);
-                }
-                return Err(e);
-            }
-            self.lock().sent += count;
-            if budget == 0 {
-                return Ok(());
-            }
+            let before = st.buf.len();
+            let signals = take(&mut st, max_batch.min(*budget));
+            *budget -= before - st.buf.len();
+            (signals, std::mem::take(&mut st.dropped))
+        };
+        if signals.is_empty() && dropped == 0 {
+            return Ok(false);
         }
+        let count = signals.len() as u64;
+        let mut batch = pb::SignalBatch {
+            signals,
+            dropped,
+            batch_id: 0,
+        };
+        let (kept, gone) = self.keep(&mut batch);
+        if let Some(gone) = gone {
+            self.gave_up(gone, "heals: no ack for batch; signals dropped");
+        }
+        if let Err(back) = send_back(tx, msg(probe_message::Body::Signals(batch))).await {
+            let (e, back) = *back;
+            if let (false, Some(probe_message::Body::Signals(batch))) = (kept, back.body) {
+                self.put_back(batch);
+            }
+            return Err(e);
+        }
+        self.lock().sent += count;
+        Ok(*budget > 0)
     }
 
     fn put_back(&self, batch: pb::SignalBatch) {
@@ -1107,19 +1146,32 @@ impl Link {
         Ok(())
     }
 
-    async fn resend_retries(&self, tx: &Tx) -> Result<(), String> {
+    /// The batches to send again now (a retry ack's, at a heartbeat, or
+    /// those released by an ack): the session loop sends them one per turn
+    /// ([`Link::send_retry`]).
+    fn retries(&self) -> BTreeSet<u64> {
+        std::mem::take(&mut self.lock().resend)
+    }
+
+    /// Sends the pending batch `id` again, charged as it goes.
+    async fn send_retry(&self, tx: &Tx, id: u64) -> Result<(), String> {
         let mut gone = Vec::new();
-        let ids: Vec<u64> = {
-            let mut st = self.lock();
-            let ids = std::mem::take(&mut st.resend);
-            ids.into_iter()
-                .filter(|&id| charge(&mut st, id, &mut gone))
-                .collect()
-        };
+        let ok = charge(&mut self.lock(), id, &mut gone);
         for g in gone {
             self.gave_up(g, "heals: batch never acknowledged; signals dropped");
         }
-        self.send_pending(tx, ids).await
+        if ok {
+            self.send_pending(tx, vec![id]).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn resend_retries(&self, tx: &Tx) -> Result<(), String> {
+        for id in self.retries() {
+            self.send_retry(tx, id).await?;
+        }
+        Ok(())
     }
 
     /// Sends the pending batches `ids`, in order, each decoded just before
@@ -1185,6 +1237,29 @@ fn charge(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> bool {
 
 /// Sends one message to the healer; one that can't go out within
 /// [`SEND_TIMEOUT`] is an error, so a stalled stream ends the session.
+/// Sends a treatment result taken from `results`. While it is being sent
+/// it is held in `results.sending`, so a session cut off meanwhile (its
+/// deadline, or the link task aborted) hands it on as undelivered with the
+/// rest; one that can't be sent loses the session's results.
+async fn send_result(
+    tx: &Tx,
+    results: &mut Results,
+    res: pb::TreatmentResult,
+    unconfirmed: &mut Unconfirmed,
+) -> Result<(), String> {
+    let m = msg(probe_message::Body::TreatmentResult(res.clone()));
+    results.sending = Some(res);
+    // Not in the stream's queue: it never reached the healer.
+    if let Err(e) = send(tx, m).await {
+        results.lose();
+        return Err(e);
+    }
+    if let Some(res) = results.sending.take() {
+        unconfirmed.sent(res);
+    }
+    Ok(())
+}
+
 async fn send(tx: &Tx, m: pb::ProbeMessage) -> Result<(), String> {
     send_within(tx, m, SEND_TIMEOUT).await
 }
@@ -1551,7 +1626,8 @@ mod tests {
         let mut results = Results::new(rx, l.exec.clone());
         rtx.send(pb::TreatmentResult::default()).await.unwrap();
         assert!(!rtx.is_closed());
-        results.lose(Some(pb::TreatmentResult::default()));
+        results.sending = Some(pb::TreatmentResult::default());
+        results.lose();
         assert!(
             rtx.is_closed(),
             "a waiting step would still see its session live"
@@ -1575,7 +1651,7 @@ mod tests {
         rtx.send(a).await.unwrap();
         let running = results.left.clone();
         let b_runs = crate::treat::tests::hold(&exec).await;
-        results.lose(None);
+        results.lose();
         drop(results);
         // Whatever was handed on meanwhile waits for the executor.
         tokio::task::yield_now().await;
@@ -1602,12 +1678,39 @@ mod tests {
         let mut results = Results::new(rx, exec.clone());
         let running = results.left.clone();
         let permit = rtx.reserve().await.unwrap();
-        results.lose(None);
+        results.lose();
         drop(results);
         permit.send(a);
         drop(running);
         let undone = tokio::time::timeout(Duration::from_secs(5), rolled.recv()).await;
         assert_eq!(undone.unwrap(), Some(0), "a landed result was lost");
+    }
+
+    /// A result whose send is cut off (the session's deadline, or the link
+    /// task aborted) is handed on as undelivered with the rest, and its step
+    /// rolled back; it isn't lost with the send.
+    #[tokio::test]
+    async fn a_result_cut_off_while_sent_is_handed_on() {
+        let (restored, mut rolled) = mpsc::unbounded_channel();
+        let (exec, _state) = crate::treat::tests::setter(restored);
+        let exec = Arc::new(exec);
+        let a = crate::treat::tests::set(&exec, 1).await;
+        let (_rtx, rx) = mpsc::channel(8);
+        let mut results = Results::new(rx, exec.clone());
+        let mut unconfirmed = Unconfirmed::new("p");
+        // A stalled stream: the send waits for room.
+        let (tx, _stream) = mpsc::channel(1);
+        tx.send(pb::ProbeMessage::default()).await.unwrap();
+        let sending = send_result(&tx, &mut results, a, &mut unconfirmed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sending)
+                .await
+                .is_err()
+        );
+        drop(results);
+        let undone = tokio::time::timeout(Duration::from_secs(5), rolled.recv()).await;
+        assert_eq!(undone.unwrap(), Some(0), "the result being sent was lost");
+        assert!(unconfirmed.results.is_empty());
     }
 
     /// A sent result is forgotten once the healer has answered a heartbeat

@@ -88,6 +88,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   acknowledges it, so they are neither resent nor given up with it. Treatment results go out
   before anything else, and one flush sends only the signals buffered when
   it started, so a flood of signals can't hold back results or heartbeats.
+  A flush or a resend sends one batch at a time, and the healer's messages,
+  results and heartbeats are handled between batches, so a backlog that
+  takes long to send (a slow path) doesn't make a live healer look silent.
 - **Signal text is made safe to store.** NUL becomes U+FFFD in every string
   (kind, source, subject, data keys and values at any depth). Data may nest
   at most 16 levels (`MAX_DATA_DEPTH`; the data object is level 1); deeper
@@ -139,7 +142,7 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   session ends while a step runs, its result can't be sent on a later one:
   the healer marks the step `unknown` and freezes the patient for a person to
   look at. The probe logs the result (treatment, step, outcome, undo_ref)
-  as a warning, and rolls an applied step back here at once, with the
+  as a warning (also one cut off while it was being sent), and rolls an applied step back here at once, with the
   remedy's deadline (the undo is used up), unless the kill switch is on.
   Several such steps of one session are rolled back newest first, so each
   undo restores the state its apply found. A step is not rolled back here

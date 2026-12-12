@@ -44,6 +44,10 @@ pub enum WelcomeMode {
     /// A proper Welcome, then the stream is never read again, so the
     /// probe's sends stall once the HTTP/2 window is full.
     Stall,
+    /// A proper Welcome; then each batch is read 300 ms after the one
+    /// before (a slow path or intake), and everything else answered as
+    /// usual.
+    Slow,
 }
 
 thread_local! {
@@ -89,6 +93,11 @@ impl probe_link_server::ProbeLink for FakeHealer {
             while let Some(Ok(m)) = inbound.next().await {
                 let Some(tx) = weak.upgrade() else { break };
                 let _ = me.got.send(m.clone());
+                if matches!(m.body, Some(probe_message::Body::Signals(_)))
+                    && *me.welcome.lock().unwrap() == WelcomeMode::Slow
+                {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
                 match m.body {
                     Some(probe_message::Body::Hello(hello)) => {
                         let mode = *me.welcome.lock().unwrap();
