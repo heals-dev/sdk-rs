@@ -110,8 +110,11 @@ struct State {
     bad_signatures: Vec<Duration>,
     /// Bounded by count ([`MAX_UNDO`]) and age ([`UNDO_TTL`]).
     undo: HashMap<String, Kept>,
-    /// The number of applies kept so far, each the `seq` of its undo: the
-    /// highest is the newest apply, even once its undo is forgotten.
+    /// Counts the changes made here: each apply kept or overrun takes the
+    /// next (the `seq` of its undo, or its `Overrun::started`), and each
+    /// rollback the healer asked for takes one too. The highest is the
+    /// newest change, even once its undo is forgotten: an undo is run here
+    /// only on a state no other change has touched since its apply.
     seq: u64,
     /// The undo refs of applies that overran their deadline and may still
     /// complete (see [`Overrun`]).
@@ -123,7 +126,7 @@ struct Overrun {
     /// Its (FAILED) result was undelivered, so the undo is rolled back here
     /// as it lands instead of kept, unless a newer apply was kept since.
     undelivered: bool,
-    /// `State::seq` when it started: an apply kept since then is newer.
+    /// Its own `State::seq`, taken as it overran: a higher one is newer.
     started: u64,
 }
 
@@ -433,15 +436,16 @@ impl Executor {
                     "heals: undelivered step not rolled back: a newer one stays applied");
                 continue;
             }
-            // An apply kept after this one, and not handed on with it (a step
-            // of a later session that got the lock first, say), ran on the
-            // state this one left: undoing this one now would overwrite its
-            // effect, which the healer has as applied. Left as it is; the
-            // healer marks this step unknown and freezes the patient.
+            // A change after this one, and not handed on with it (a step of
+            // a later session that got the lock first, one that overran, or
+            // the healer's rollback of an older step), ran on the state this
+            // one left: undoing this one now would overwrite it, and the
+            // healer has it as done. Left as it is; the healer marks this
+            // step unknown and freezes the patient.
             let newer_in_batch = batch.iter().filter(|&&s| s > seq).count() as u64;
             if st.seq - seq > newer_in_batch {
                 tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
-                    "heals: undelivered step not rolled back: a newer step has applied since");
+                    "heals: undelivered step not rolled back: a newer step has applied or been rolled back since");
                 stays = true;
                 continue;
             }
@@ -501,6 +505,10 @@ impl Executor {
                 // that fails or overruns can't run a second time.
                 Some(rb) => match st.undo.remove(&s.undo_ref) {
                     Some(kept) => {
+                        // A change too: an older step undone under a newer
+                        // one changes the state the newer one's undo would
+                        // restore.
+                        st.seq += 1;
                         let rb = rb.clone();
                         guarded(self.timeout, move || rb(kept.undo)).await
                     }
@@ -527,6 +535,9 @@ impl Executor {
                     res.undo_ref = r;
                 }
                 Err(Failure::Overran(task)) if remedy.rollback.is_some() => {
+                    // Its own seq: another apply that overruns after it,
+                    // with nothing kept between, is still newer.
+                    st.seq += 1;
                     let started = st.seq;
                     st.late.insert(
                         r.clone(),
@@ -630,11 +641,11 @@ impl Late {
     /// The apply that overran under `r` has ended, with `undo` if it
     /// completed. Its undo is kept for the healer's rollback; if its result
     /// was undelivered meanwhile, it is rolled back here instead (not with
-    /// the kill switch on). Not once another apply was kept after it
-    /// started: that one ran on the state this one left, and this undo
-    /// would overwrite it. The undo is then kept, ordered by when this
-    /// apply started, so [`Executor::undelivered_all`] sees the other one
-    /// as newer too.
+    /// the kill switch on). Not once anything changed after it started
+    /// (another apply kept or overrun, or a rollback the healer asked
+    /// for): that ran on the state this one left, and this undo would
+    /// overwrite it. The undo is kept, ordered by when this apply started,
+    /// so [`Executor::undelivered_all`] sees those changes as newer too.
     async fn landed(self, r: String, remedy: String, undo: Option<Undo>) {
         let mut st = self.state.lock().await;
         let seq = st.seq;
@@ -643,7 +654,7 @@ impl Late {
             started,
         } = st.late.remove(&r).unwrap_or(Overrun {
             undelivered: false,
-            started: seq,
+            started: 0,
         });
         let Some(undo) = undo else {
             return;
@@ -658,7 +669,7 @@ impl Late {
             );
             if undelivered {
                 tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
-                    "heals: undelivered step completed late; not rolled back: a newer step has applied since");
+                    "heals: undelivered step completed late; not rolled back: a newer step has applied or been rolled back since");
             } else {
                 tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
                     "heals: remedy completed after its deadline; its undo is kept");
@@ -666,7 +677,13 @@ impl Late {
             return;
         }
         if !undelivered {
-            st.keep(r.clone(), remedy.clone(), undo, (self.clock.mono)());
+            st.keep_as(
+                r.clone(),
+                remedy.clone(),
+                undo,
+                (self.clock.mono)(),
+                started,
+            );
             tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
                 "heals: remedy completed after its deadline; its undo is kept");
             return;
@@ -674,7 +691,7 @@ impl Late {
         let rollback = self.remedies.get(&remedy).and_then(|x| x.rollback.clone());
         match rollback {
             Some(_) if self.kill.load(Ordering::SeqCst) => {
-                st.keep(r.clone(), remedy, undo, (self.clock.mono)());
+                st.keep_as(r.clone(), remedy, undo, (self.clock.mono)(), started);
                 tracing::warn!(undo_ref = %r, patient = %self.patient,
                     "heals: undelivered step completed late; not rolled back: the kill switch is on");
             }
@@ -1149,6 +1166,74 @@ pub(crate) mod tests {
         }
         // A was rolled back as it landed, to the state X left.
         assert_eq!(state.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two applies that overrun, with nothing kept between them: when the
+    /// older, undelivered, lands while the newer still runs, it is not
+    /// rolled back under the newer one; its undo is kept.
+    #[tokio::test]
+    async fn a_late_undelivered_apply_is_not_rolled_back_under_a_newer_late_one() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (exec, state) = setter_and_late(gate.clone());
+        let a = run_remedy(&exec, "slow").await;
+        let b = run_remedy(&exec, "slow").await;
+        assert!(a.detail.contains("overran") && b.detail.contains("overran"));
+        exec.undelivered_all(vec![a.clone()]).await;
+        // A lands first (the semaphore is fair); B still runs.
+        gate.add_permits(1);
+        while exec.state.lock().await.late.len() == 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.load(Ordering::SeqCst), 3, "A was undone under B");
+        assert!(exec.state.lock().await.undo.contains_key(&a.undo_ref));
+        gate.add_permits(1);
+        while !exec.state.lock().await.late.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The healer's rollback of an older step X, run after A applied, is a
+    /// change too: A undelivered is then not rolled back here, which would
+    /// bring X's effect back (A's undo restores the state X left).
+    #[tokio::test]
+    async fn an_undelivered_step_is_not_rolled_back_after_an_older_one_was() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (exec, state) = setter_and_late(gate.clone());
+        let x = set(&exec, 1).await;
+        let a = set(&exec, 2).await;
+        let rollback = TreatmentStep {
+            action: Action::Rollback as i32,
+            remedy: "set".into(),
+            undo_ref: x.undo_ref.clone(),
+            ..Default::default()
+        };
+        {
+            let mut st = exec.state.lock().await;
+            let undone = exec.run(&mut st, &rollback, Params::default()).await;
+            assert_eq!(undone.outcome, Outcome::RolledBack as i32);
+        }
+        assert_eq!(state.load(Ordering::SeqCst), 0);
+        exec.undelivered_all(vec![a.clone()]).await;
+        assert_eq!(state.load(Ordering::SeqCst), 0, "X's effect came back");
+        assert!(exec.state.lock().await.undo.contains_key(&a.undo_ref));
+        // The same for an apply that overran and lands after the rollback.
+        let y = set(&exec, 5).await;
+        let late = run_remedy(&exec, "slow").await;
+        exec.undelivered_all(vec![late.clone()]).await;
+        let rollback = TreatmentStep {
+            undo_ref: y.undo_ref.clone(),
+            ..rollback
+        };
+        {
+            let mut st = exec.state.lock().await;
+            exec.run(&mut st, &rollback, Params::default()).await;
+        }
+        gate.add_permits(1);
+        while !exec.state.lock().await.late.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.load(Ordering::SeqCst), 3, "Y's effect came back");
+        assert!(exec.state.lock().await.undo.contains_key(&late.undo_ref));
     }
 
     /// Once a newer step handed on with it can't be rolled back (forward
