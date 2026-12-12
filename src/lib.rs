@@ -26,8 +26,8 @@ use std::time::Duration;
 pub use error::Error;
 pub use link::{
     CONNECT_TIMEOUT, IDLE_HEARTBEATS, MAX_BATCH_BYTES, MAX_BATCH_SENDS,
-    MAX_HEALER_MESSAGES_PER_MINUTE, MAX_HEARTBEAT, MAX_RECV_BYTES, MAX_SIGNAL_BYTES,
-    MAX_TREATMENTS, PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
+    MAX_HEALER_MESSAGES_PER_MINUTE, MAX_HEARTBEAT, MAX_RECV_BYTES, MAX_SESSION_AGE,
+    MAX_SIGNAL_BYTES, MAX_TREATMENTS, PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
 };
 pub use remedy::{BlastRadius, BoxError, Domain, Params, Remedy, Reversibility, Undo, undo};
 pub use signal::{MAX_DATA_DEPTH, Severity, Signal};
@@ -65,6 +65,9 @@ pub struct Config {
     pub max_pending: usize,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
+    /// How long a session may last; a shorter one ends sooner (at most
+    /// [`MAX_SESSION_AGE`], which 0 also means). See [`MAX_SESSION_AGE`].
+    pub max_session_age: Duration,
 }
 
 impl Config {
@@ -84,6 +87,7 @@ impl Config {
             max_pending: 64,
             min_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(30),
+            max_session_age: MAX_SESSION_AGE,
         }
     }
 }
@@ -180,6 +184,10 @@ impl Probe {
                 flush_every: self.cfg.flush_every,
                 min_backoff: self.cfg.min_backoff,
                 max_backoff: self.cfg.max_backoff,
+                max_session_age: match self.cfg.max_session_age {
+                    Duration::ZERO => MAX_SESSION_AGE,
+                    age => age.min(MAX_SESSION_AGE),
+                },
                 max_pending: self.cfg.max_pending.max(1),
                 tls: self.cfg.tls.clone(),
                 remedies: descriptors,

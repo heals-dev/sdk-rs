@@ -12,7 +12,9 @@
 //! With [`client_tls_with_crl`] the healer's certificate is also checked
 //! against a certificate revocation list from its CA, read again at every
 //! handshake (sessions are never resumed, so every connection is a full
-//! handshake), so a CRL file kept up to date takes effect without a restart.
+//! handshake), so a CRL file kept up to date takes effect without a restart:
+//! at the next connection, and for a link session already open, within
+//! [`crate::MAX_SESSION_AGE`] (one hour), after which the probe reconnects.
 //! A CRL that can't be read, isn't from the CA, or is past its next update
 //! fails the handshake: a revoked healer is never trusted for want of a
 //! fresh list.

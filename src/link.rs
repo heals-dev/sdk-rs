@@ -39,6 +39,8 @@
 //! healer for [`IDLE_HEARTBEATS`] heartbeat intervals (it answers every
 //! heartbeat). More than [`MAX_HEALER_MESSAGES_PER_MINUTE`] messages from
 //! the healer end the session, and the reconnect waits the longest backoff.
+//! A session lasts at most [`MAX_SESSION_AGE`]: then it ends once nothing
+//! of it is in flight, and the probe reconnects with a full handshake.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
@@ -91,6 +93,15 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many heartbeat intervals may pass with nothing at all from the
 /// healer (it answers every heartbeat) before the session counts as lost.
 pub const IDLE_HEARTBEATS: u32 = 3;
+
+/// How long a session may last. The healer's certificate, its expiry and
+/// the CRL are checked only at a handshake, so a session opened before the
+/// healer's certificate was revoked (or expired) would otherwise stay
+/// trusted for as long as the peer keeps it up. Past this age (less up to a
+/// tenth, at random, so probes don't reconnect together) the probe ends the
+/// session as soon as no step of it is in flight and every result it sent
+/// is confirmed, and reconnects at once with a full handshake.
+pub const MAX_SESSION_AGE: Duration = Duration::from_secs(3600);
 
 /// The longest heartbeat interval the probe takes from a Welcome. The
 /// interval also sets how long the healer may stay silent
@@ -200,6 +211,7 @@ pub(crate) struct LinkConfig {
     pub flush_every: Duration,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
+    pub max_session_age: Duration,
     pub max_pending: usize,
     pub tls: Option<Tls>,
     pub remedies: Vec<pb::RemedyDescriptor>,
@@ -491,6 +503,8 @@ impl Drop for Unconfirmed {
 
 enum Down {
     Refused,
+    /// The session reached its age ([`MAX_SESSION_AGE`]).
+    Aged,
     /// The healer sent more than [`MAX_HEALER_MESSAGES_PER_MINUTE`].
     Flooded,
     Lost(String),
@@ -584,11 +598,19 @@ impl Link {
             // keeps ending sessions soon after Welcome gets reconnects (each
             // a TLS handshake and a resend) at most once per max_backoff,
             // not twice a second.
-            if ready.is_some_and(|at: tokio::time::Instant| at.elapsed() >= self.cfg.max_backoff) {
+            // One that ended at its age held as long as a session may.
+            if matches!(down, Down::Aged)
+                || ready
+                    .is_some_and(|at: tokio::time::Instant| at.elapsed() >= self.cfg.max_backoff)
+            {
                 backoff = self.cfg.min_backoff;
             }
             let wait = match &down {
                 Down::Refused => self.cfg.max_backoff,
+                Down::Aged => {
+                    tracing::debug!(patient = %self.cfg.patient, "heals: session reached its age; reconnecting");
+                    backoff
+                }
                 Down::Flooded => {
                     tracing::warn!(patient = %self.cfg.patient, max = MAX_HEALER_MESSAGES_PER_MINUTE,
                         "heals: the healer sent too many messages in a minute; reconnecting after the longest backoff");
@@ -745,8 +767,25 @@ impl Link {
         let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
         let mut results = Results::new(rx, self.exec.clone());
         let mut unconfirmed = Unconfirmed::new(&self.cfg.patient);
+        // The session's age, less up to a tenth (see MAX_SESSION_AGE).
+        let age = self.cfg.max_session_age;
+        let jitter = rand::random_range(0..=age.as_millis() as u64 / 10);
+        let aged = tokio::time::sleep(age.saturating_sub(Duration::from_millis(jitter)));
+        tokio::pin!(aged);
+        let mut old = false;
 
         loop {
+            // Past its age, the session ends once nothing of it is in
+            // flight: no step running (each holds `results.left`), no result
+            // waiting to go out, none sent and not yet confirmed. Ending
+            // sooner would hand a step's result on as undelivered.
+            if old
+                && Arc::strong_count(&results.left) == 1
+                && results.rx.is_empty()
+                && unconfirmed.results.is_empty()
+            {
+                return Down::Aged;
+            }
             // Results first, so nothing else can hold them back.
             tokio::select! {
                 biased;
@@ -815,6 +854,7 @@ impl Link {
                         return Down::Lost(e);
                     }
                 }
+                () = &mut aged, if !old => old = true,
             }
         }
     }
@@ -1328,6 +1368,7 @@ mod tests {
                 flush_every: Duration::from_millis(500),
                 min_backoff: Duration::from_millis(500),
                 max_backoff: Duration::from_secs(30),
+                max_session_age: MAX_SESSION_AGE,
                 max_pending: 64,
                 tls: None,
                 remedies: Vec::new(),

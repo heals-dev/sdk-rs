@@ -999,3 +999,64 @@ async fn the_healer_message_limit_spans_sessions() {
     );
     h.stop().await;
 }
+
+/// A session ends at its age (here shortened), so the probe reconnects
+/// with a full handshake, and the CRL and the healer's certificate are
+/// checked again, however long the healer keeps the session up.
+#[tokio::test]
+async fn a_session_ends_at_its_age_and_the_probe_reconnects() {
+    let mut h = start(None, Acks::All).await;
+    let mut cfg = config(h.addr);
+    cfg.max_session_age = Duration::from_millis(400);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    for _ in 0..3 {
+        hello_within(&mut h, 8).await;
+    }
+    h.stop().await;
+}
+
+/// A session past its age waits for a step in flight: its result goes out
+/// on the session it was issued for, not handed on as undelivered.
+#[tokio::test]
+async fn a_session_past_its_age_waits_for_its_steps() {
+    let mut h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_secs(5);
+    cfg.max_session_age = Duration::from_millis(300);
+    let probe = Probe::new(cfg).unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let g = gate.clone();
+    probe
+        .remedy(
+            Remedy::new("gated", "Waits for the test.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .apply(move |_| {
+                    let g = g.clone();
+                    async move {
+                        g.acquire().await.unwrap().forget();
+                        Ok(undo(()))
+                    }
+                }),
+        )
+        .unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    ready(&probe).await;
+    let session = probe.status().session;
+    h.send(healer_message::Body::Treatment(pb::TreatmentRequest {
+        envelope: Some(Step::apply("gated").sign(&key.sk)),
+    }))
+    .await;
+    // Well past its age, with the step still running.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(probe.status().session, session, "ended with a step running");
+    gate.add_permits(1);
+    let r = result(h.next(is_result).await);
+    assert_eq!(r.outcome, Outcome::Applied as i32, "{r:?}");
+    hello_within(&mut h, 8).await;
+    assert_ne!(probe.status().session, session);
+    h.stop().await;
+}
