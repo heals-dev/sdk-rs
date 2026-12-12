@@ -65,6 +65,11 @@ pub(crate) struct Executor {
 
 #[derive(Default)]
 struct State {
+    /// The latest time a step was handled at. The clock this executor goes
+    /// by never moves back past it: a nonce is forgotten once that time is
+    /// past its expiry, so a wall clock stepped back (NTP, a VM resume) must
+    /// not make its step fresh again.
+    latest: Option<SystemTime>,
     nonces: HashMap<String, SystemTime>,
     recent: Vec<SystemTime>,
     /// When steps were refused for a bad signature, another patient, expiry
@@ -160,7 +165,10 @@ impl Executor {
             self.refused(Reason::Replay, "its session ended");
             return rejected(env, None, Reason::Replay);
         }
-        let now = SystemTime::now();
+        let now = guard
+            .latest
+            .map_or(SystemTime::now(), |t| t.max(SystemTime::now()));
+        guard.latest = Some(now);
         prune(&mut guard, now);
         // A peer that keeps sending bad signatures gets no more verifying.
         if guard.bad_signatures.len() >= MAX_BAD_SIGNATURES {
@@ -895,6 +903,62 @@ pub(crate) mod tests {
         let mut st = exec.state.lock().await;
         let p = serde_json::json!({ "to": to }).as_object().unwrap().clone();
         exec.run(&mut st, &step, p).await
+    }
+
+    /// A wall clock stepped back past the time a nonce was forgotten at
+    /// doesn't make its step fresh again: the executor's time never moves
+    /// back.
+    #[tokio::test]
+    async fn a_clock_stepped_back_does_not_readmit_a_forgotten_nonce() {
+        use ed25519_dalek::Signer;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = Key {
+            algorithm: admission::ED25519.into(),
+            public: sk.verifying_key().to_bytes().to_vec(),
+        };
+        let bump = Remedy::new("bump", "d")
+            .apply(|_p| async { Ok(undo(1_u8)) })
+            .rollback(|_u| async { Ok(()) });
+        let exec = Executor::new(
+            HashMap::from([("k".to_string(), key)]),
+            Some(vec![admission::ED25519.into()]),
+            Arc::new(HashMap::from([("bump".to_string(), bump)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let now = SystemTime::now();
+        let step = TreatmentStep {
+            patient: "p".into(),
+            session_id: "s".into(),
+            nonce: vec![1; 16],
+            issued_at: Some(now.into()),
+            expires_at: Some((now + Duration::from_secs(10)).into()),
+            ..apply()
+        };
+        let payload = step.encode_to_vec();
+        let env = SignedEnvelope {
+            signature: sk.sign(&payload).to_bytes().to_vec(),
+            payload,
+            key_id: "k".into(),
+            algorithm: admission::ED25519.into(),
+        };
+        // The step ran, and later its nonce was forgotten at a time past
+        // its expiry; then the clock stepped back to now.
+        assert_eq!(
+            exec.handle("p", "s", &env, || true).await.outcome,
+            Outcome::Applied as i32
+        );
+        {
+            let mut st = exec.state.lock().await;
+            let later = now + Duration::from_secs(120);
+            prune(&mut st, later);
+            assert!(st.nonces.is_empty());
+            st.latest = Some(later);
+        }
+        let again = exec.handle("p", "s", &env, || true).await;
+        assert_eq!(reason(&again), pb::RejectReason::Expired, "{again:?}");
     }
 
     /// An error whose Display panics.
