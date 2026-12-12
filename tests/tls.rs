@@ -16,7 +16,11 @@ struct Pki {
     dir: tempfile::TempDir,
     ca_pem: String,
     server: (String, String),
+    issuer: Issuer<'static, KeyPair>,
 }
+
+/// The healer certificate's serial number.
+const HEALER_SERIAL: u64 = 42;
 
 fn pki() -> Pki {
     pki_with(&[heals::HEALER_ID])
@@ -31,10 +35,11 @@ fn pki_with(healer_uris: &[&str]) -> Pki {
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let issuer = Issuer::new(ca_params, ca_key);
 
-    let leaf = |sans: Vec<SanType>| {
+    let leaf = |sans: Vec<SanType>, serial: u64| {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
         p.subject_alt_names = sans;
+        p.serial_number = Some(serial.into());
         (
             p.signed_by(&key, &issuer).unwrap().pem(),
             key.serialize_pem(),
@@ -46,10 +51,13 @@ fn pki_with(healer_uris: &[&str]) -> Pki {
             .iter()
             .map(|u| SanType::URI((*u).try_into().unwrap())),
     );
-    let server = leaf(server_sans);
-    let client = leaf(vec![SanType::URI(
-        "spiffe://heals.dev/patient/inventory".try_into().unwrap(),
-    )]);
+    let server = leaf(server_sans, HEALER_SERIAL);
+    let client = leaf(
+        vec![SanType::URI(
+            "spiffe://heals.dev/patient/inventory".try_into().unwrap(),
+        )],
+        7,
+    );
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("ca.crt"), ca.pem()).unwrap();
@@ -59,6 +67,7 @@ fn pki_with(healer_uris: &[&str]) -> Pki {
         dir,
         ca_pem: ca.pem(),
         server,
+        issuer,
     }
 }
 
@@ -297,4 +306,102 @@ async fn the_host_name_is_still_checked() {
     let probe = Probe::new(cfg).unwrap();
     probe.start();
     assert!(!becomes_ready(&probe, Duration::from_millis(600)).await);
+}
+
+/// A CRL from `issuer` revoking `serial` (none with 0), valid until the
+/// year `until`.
+fn crl(
+    issuer: &Issuer<'static, KeyPair>,
+    serial: u64,
+    until: i32,
+) -> rcgen::CertificateRevocationList {
+    rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2020, 1, 1),
+        next_update: rcgen::date_time_ymd(until, 1, 1),
+        crl_number: 1_u64.into(),
+        issuing_distribution_point: None,
+        revoked_certs: (serial != 0)
+            .then(|| rcgen::RevokedCertParams {
+                serial_number: serial.into(),
+                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+                reason_code: None,
+                invalidity_date: None,
+            })
+            .into_iter()
+            .collect(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(issuer)
+    .unwrap()
+}
+
+/// The probe's TLS for `p` with the CRL in `crl_file`.
+fn tls_with_crl(p: &Pki, crl_file: &std::path::Path) -> heals::Tls {
+    let (cert, key, ca) = files(p);
+    heals::client_tls_with_crl(cert, key, ca, heals::HEALER_ID, crl_file)
+        .unwrap()
+        .server_name("localhost")
+}
+
+/// Whether a probe using `crl_file` gets ready against the healer of `p`.
+async fn connects_with_crl(p: &Pki, crl_file: &std::path::Path) -> bool {
+    connects_with(p, tls_with_crl(p, crl_file)).await
+}
+
+/// Whether a probe with `tls` gets ready against the healer of `p`.
+async fn connects_with(p: &Pki, tls: heals::Tls) -> bool {
+    let (addr, _got) = tls_healer(p).await;
+    let mut cfg = Config::new("inventory", addr.to_string());
+    cfg.tls = Some(tls);
+    cfg.min_backoff = Duration::from_millis(20);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    for _ in 0..40 {
+        if probe.status().state == "ready" {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// A healer whose certificate its CA has revoked is never trusted; one the
+/// CRL doesn't list is, with the CRL as PEM or DER.
+#[tokio::test]
+async fn a_revoked_healer_is_refused() {
+    let p = pki();
+    let file = p.dir.path().join("healer.crl");
+    std::fs::write(&file, crl(&p.issuer, 0, 2099).der()).unwrap();
+    assert!(connects_with_crl(&p, &file).await, "a DER CRL");
+    std::fs::write(&file, crl(&p.issuer, 0, 2099).pem().unwrap()).unwrap();
+    let tls = tls_with_crl(&p, &file);
+    assert!(connects_with(&p, tls.clone()).await, "an unrevoked healer");
+    // Read at every handshake: the same settings refuse it once the CRL
+    // file lists it.
+    std::fs::write(&file, crl(&p.issuer, HEALER_SERIAL, 2099).pem().unwrap()).unwrap();
+    assert!(!connects_with(&p, tls).await, "a revoked healer");
+}
+
+/// A CRL past its next update, from another CA, or gone refuses the
+/// healer: revocation fails closed.
+#[tokio::test]
+async fn a_stale_foreign_or_missing_crl_refuses_the_healer() {
+    let p = pki();
+    let file = p.dir.path().join("healer.crl");
+    std::fs::write(&file, crl(&p.issuer, 0, 2021).pem().unwrap()).unwrap();
+    assert!(!connects_with_crl(&p, &file).await, "an expired CRL");
+    let other = pki();
+    std::fs::write(&file, crl(&other.issuer, 0, 2099).pem().unwrap()).unwrap();
+    assert!(!connects_with_crl(&p, &file).await, "another CA's CRL");
+    let (cert, key, ca) = files(&p);
+    assert!(
+        heals::client_tls_with_crl(
+            &cert,
+            &key,
+            &ca,
+            heals::HEALER_ID,
+            p.dir.path().join("none.crl")
+        )
+        .is_err()
+    );
 }

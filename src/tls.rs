@@ -8,8 +8,15 @@
 //! Beyond the CA chain and the host name, the healer's certificate must carry
 //! its identity as a URI SAN ([`HEALER_ID`] unless [`client_tls_for`] names
 //! another), so no other certificate from the same CA can pose as the healer.
+//!
+//! With [`client_tls_with_crl`] the healer's certificate is also checked
+//! against a certificate revocation list from its CA, read again at every
+//! handshake, so a CRL file kept up to date takes effect without a restart.
+//! A CRL that can't be read, isn't from the CA, or is past its next update
+//! fails the handshake: a revoked healer is never trusted for want of a
+//! fresh list.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls::client::WebPkiServerVerifier;
@@ -17,7 +24,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls_pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
+};
 use x509_parser::extensions::GeneralName;
 
 use crate::Error;
@@ -77,14 +86,64 @@ pub fn client_tls_for(
     ca: impl AsRef<Path>,
     healer_id: &str,
 ) -> Result<Tls, Error> {
+    build(cert.as_ref(), key.as_ref(), ca.as_ref(), healer_id, None)
+}
+
+/// Like [`client_tls_for`], and the healer's certificate must not be listed
+/// in the certificate revocation list `crl` (PEM or DER), signed by the CA
+/// that issued it. The file is read at every handshake; one that can't be
+/// read, isn't signed by that CA, or is past its next update refuses the
+/// connection.
+pub fn client_tls_with_crl(
+    cert: impl AsRef<Path>,
+    key: impl AsRef<Path>,
+    ca: impl AsRef<Path>,
+    healer_id: &str,
+    crl: impl AsRef<Path>,
+) -> Result<Tls, Error> {
+    let crl = crl.as_ref().to_path_buf();
+    // Read once now too, so a wrong path is an error here, not only a
+    // refused handshake later.
+    read_crls(&crl).map_err(|e| Error::Tls(format!("CRL: {e}")))?;
+    build(
+        cert.as_ref(),
+        key.as_ref(),
+        ca.as_ref(),
+        healer_id,
+        Some(crl),
+    )
+}
+
+/// The CRLs in a file: PEM blocks, or else one DER CRL.
+fn read_crls(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let pem: Vec<_> = CertificateRevocationListDer::pem_slice_iter(&raw)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !pem.is_empty() {
+        return Ok(pem);
+    }
+    if raw.first() == Some(&0x30) {
+        return Ok(vec![CertificateRevocationListDer::from(raw)]);
+    }
+    Err(format!("{}: no CRL found", path.display()))
+}
+
+fn build(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+    healer_id: &str,
+    crl: Option<PathBuf>,
+) -> Result<Tls, Error> {
     let tls_err = |what: &str, e: &dyn std::fmt::Display| Error::Tls(format!("{what}: {e}"));
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert.as_ref())
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .map_err(|e| tls_err("client certificate", &e))?
         .collect::<Result<_, _>>()
         .map_err(|e| tls_err("client certificate", &e))?;
-    let key = PrivateKeyDer::from_pem_file(key.as_ref()).map_err(|e| tls_err("client key", &e))?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| tls_err("client key", &e))?;
     let mut roots = rustls::RootCertStore::empty();
-    for ca in CertificateDer::pem_file_iter(ca.as_ref()).map_err(|e| tls_err("CA", &e))? {
+    for ca in CertificateDer::pem_file_iter(ca).map_err(|e| tls_err("CA", &e))? {
         roots
             .add(ca.map_err(|e| tls_err("CA", &e))?)
             .map_err(|e| tls_err("CA", &e))?;
@@ -93,11 +152,17 @@ pub fn client_tls_for(
         return Err(Error::Tls("CA: no certificates found".into()));
     }
     let provider = Arc::new(provider());
-    let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+    let roots = Arc::new(roots);
+    let webpki = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
         .build()
         .map_err(|e| tls_err("CA", &e))?;
     let verifier = Arc::new(HealerVerifier {
         webpki,
+        revocation: crl.map(|crl| Revocation {
+            crl,
+            roots,
+            provider: provider.clone(),
+        }),
         id: healer_id.to_string(),
     });
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
@@ -119,7 +184,32 @@ pub fn client_tls_for(
 #[derive(Debug)]
 struct HealerVerifier {
     webpki: Arc<WebPkiServerVerifier>,
+    revocation: Option<Revocation>,
     id: String,
+}
+
+/// What a revocation check needs: the CRL file, read at each handshake.
+#[derive(Debug)]
+struct Revocation {
+    crl: PathBuf,
+    roots: Arc<rustls::RootCertStore>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl Revocation {
+    /// The WebPKI verifier with the CRL as it is now: only the healer's own
+    /// certificate is checked (the CA is pinned), a status the CRL can't
+    /// give (one from another CA) refuses, and so does a CRL past its next
+    /// update.
+    fn verifier(&self) -> Result<Arc<WebPkiServerVerifier>, rustls::Error> {
+        let crls = read_crls(&self.crl).map_err(|e| rustls::Error::General(format!("CRL: {e}")))?;
+        WebPkiServerVerifier::builder_with_provider(self.roots.clone(), self.provider.clone())
+            .with_crls(crls)
+            .only_check_end_entity_revocation()
+            .enforce_revocation_expiration()
+            .build()
+            .map_err(|e| rustls::Error::General(format!("CRL: {e}")))
+    }
 }
 
 impl ServerCertVerifier for HealerVerifier {
@@ -131,7 +221,15 @@ impl ServerCertVerifier for HealerVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let verified = self.webpki.verify_server_cert(
+        let fresh;
+        let webpki = match &self.revocation {
+            Some(r) => {
+                fresh = r.verifier()?;
+                &fresh
+            }
+            None => &self.webpki,
+        };
+        let verified = webpki.verify_server_cert(
             end_entity,
             intermediates,
             server_name,

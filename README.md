@@ -151,6 +151,14 @@ The healer's identity is checked too: its certificate must carry the URI SAN
 another), on top of the CA chain and the host name, so no other certificate
 from the same CA can pose as the healer. Nothing is sent before that check.
 
+Revocation: `client_tls` alone has none, so a healer certificate revoked
+but not expired is still trusted. `client_tls_with_crl(cert, key, ca,
+HEALER_ID, "healer.crl")` also checks the healer's certificate against a
+certificate revocation list (PEM or DER) signed by its CA. The file is read
+again at every handshake, so replacing it takes effect at the next
+connection; a CRL that can't be read, is from another CA, or is past its
+next update refuses the connection (keep it refreshed before then).
+
 ## Example
 
 `examples/inventory.rs`: with `FAULT=stuck_cache` every stock lookup fails
