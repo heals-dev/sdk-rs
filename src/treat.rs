@@ -4,7 +4,10 @@
 //! the same deadline: one that hangs or panics refuses only that step
 //! (`invalid_params`). Being sync, a hung `validate` keeps its blocking
 //! thread until it returns, but no longer holds the executor. An undo is
-//! used up when its rollback starts, whatever the outcome.
+//! used up when its rollback starts, whatever the outcome. An apply that
+//! overruns its deadline is reported FAILED with an undo_ref and keeps
+//! running: if it completes, its undo is kept under that ref (or rolled back
+//! here, if its result was undelivered).
 //!
 //! Undo values are bounded: at most [`MAX_UNDO`] are kept, each for at most
 //! [`UNDO_TTL`]. Past either bound the oldest is forgotten, and a rollback of
@@ -54,7 +57,8 @@ pub(crate) struct Executor {
     /// When the nonce store was created: steps issued before it are refused,
     /// so a restart or stop/start (an empty store) can't readmit a step.
     started: SystemTime,
-    state: Mutex<State>,
+    /// Shared with the watchers of remedies that overran (see `run`).
+    state: Arc<Mutex<State>>,
     /// Steps refused so far, for sampling the refusal log.
     refusals: AtomicU64,
 }
@@ -70,6 +74,10 @@ struct State {
     undo: HashMap<String, Kept>,
     /// Order of insertion into `undo`: the lowest is the oldest.
     seq: u64,
+    /// The undo refs of applies that overran their deadline and may still
+    /// complete: true once their (FAILED) result was undelivered, so the
+    /// undo is rolled back here as it lands instead of kept.
+    late: HashMap<String, bool>,
 }
 
 struct Kept {
@@ -127,7 +135,7 @@ impl Executor {
             timeout,
             kill,
             started: SystemTime::now(),
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
             refusals: AtomicU64::new(0),
         }
     }
@@ -288,10 +296,23 @@ impl Executor {
         }
         tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, ?outcome, undo_ref = %res.undo_ref,
             patient = %self.patient, "heals: treatment result not delivered: its session ended");
-        if outcome != Outcome::Applied || res.undo_ref.is_empty() {
+        if !matches!(outcome, Outcome::Applied | Outcome::Failed) || res.undo_ref.is_empty() {
             return;
         }
         let mut st = self.state.lock().await;
+        // An apply that overran and may still complete: rolled back as it
+        // lands (see `landed`).
+        if let Some(undelivered) = st.late.get_mut(&res.undo_ref) {
+            *undelivered = true;
+            tracing::warn!(undo_ref = %res.undo_ref, patient = %self.patient,
+                "heals: undelivered step overran; rolled back here if it completes");
+            return;
+        }
+        // FAILED outright, or a rollback: nothing to undo. One that overran
+        // and has completed since has its undo kept, and is rolled back.
+        if outcome == Outcome::Failed && !st.undo.contains_key(&res.undo_ref) {
+            return;
+        }
         // Read after the lock wait: a running step may have held it for its
         // deadline, and the switch may have been turned on meanwhile.
         if self.kill.load(Ordering::SeqCst) {
@@ -349,14 +370,49 @@ impl Executor {
             }
         } else {
             let apply = remedy.apply.clone().expect("checked at registration");
-            match guarded(self.timeout, move || apply(params)).await {
+            // The undo ref is chosen up front: an apply that overruns its
+            // deadline is reported FAILED with it, and keeps running (it may
+            // be past the point of no return, say in spawn_blocking work,
+            // which an abort can't stop). If it still completes, its undo is
+            // kept under this ref, so the healer can roll it back.
+            let r = crate::new_id();
+            match within(self.timeout, move || apply(params)).await {
                 Ok(undo) => {
-                    let r = crate::new_id();
                     st.keep(r.clone(), s.remedy.clone(), undo, SystemTime::now());
                     res.outcome = Outcome::Applied as i32;
                     res.undo_ref = r;
                 }
-                Err(e) => fail(&mut res, e),
+                Err(Failure::Overran(task)) if remedy.rollback.is_some() => {
+                    st.late.insert(r.clone(), false);
+                    fail(
+                        &mut res,
+                        format!(
+                            "overran deadline; if it still completes, undo_ref {r} rolls it back"
+                        ),
+                    );
+                    res.undo_ref = r.clone();
+                    let late = Late {
+                        state: self.state.clone(),
+                        remedies: self.remedies.clone(),
+                        kill: self.kill.clone(),
+                        timeout: self.timeout,
+                        patient: self.patient.clone(),
+                    };
+                    let remedy = s.remedy.clone();
+                    tokio::spawn(async move {
+                        let undo = match task.await {
+                            Ok(Ok(undo)) => Some(undo),
+                            _ => None,
+                        };
+                        late.landed(r, remedy, undo).await;
+                    });
+                }
+                Err(Failure::Overran(task)) => {
+                    // Nothing to undo it with: stopped where it can be.
+                    task.abort();
+                    fail(&mut res, "deadline exceeded".into());
+                }
+                Err(Failure::Error(e)) => fail(&mut res, e),
             }
         }
         res.duration_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
@@ -367,20 +423,86 @@ impl Executor {
 /// Runs a remedy in its own task with a deadline: a panic or an overrun is a
 /// failure, never a crash of the service. The remedy's closure is called in
 /// that task too, so code before its first await (a panic, or blocking) is
-/// covered as well.
+/// covered as well. An overrun is aborted.
 async fn guarded<T: Send + 'static>(
     timeout: Duration,
     call: impl FnOnce() -> crate::remedy::BoxFuture<Result<T, crate::remedy::BoxError>> + Send + 'static,
 ) -> Result<T, String> {
+    match within(timeout, call).await {
+        Ok(v) => Ok(v),
+        Err(Failure::Error(e)) => Err(e),
+        Err(Failure::Overran(task)) => {
+            task.abort();
+            Err("deadline exceeded".into())
+        }
+    }
+}
+
+type Task<T> = tokio::task::JoinHandle<Result<T, crate::remedy::BoxError>>;
+
+/// Why a remedy run by [`within`] gave no value.
+enum Failure<T> {
+    /// It failed or panicked.
+    Error(String),
+    /// It is still running past the deadline: its task, which the caller
+    /// aborts or watches.
+    Overran(Task<T>),
+}
+
+/// [`guarded`] without the abort: an overrun hands back the running task.
+async fn within<T: Send + 'static>(
+    timeout: Duration,
+    call: impl FnOnce() -> crate::remedy::BoxFuture<Result<T, crate::remedy::BoxError>> + Send + 'static,
+) -> Result<T, Failure<T>> {
     let mut task = tokio::spawn(async move { call().await });
     match tokio::time::timeout(timeout, &mut task).await {
         Ok(Ok(Ok(v))) => Ok(v),
-        Ok(Ok(Err(e))) => Err(shown(&*e)),
-        Ok(Err(join)) if join.is_panic() => Err("remedy panicked".into()),
-        Ok(Err(join)) => Err(join.to_string()),
-        Err(_) => {
-            task.abort();
-            Err("deadline exceeded".into())
+        Ok(Ok(Err(e))) => Err(Failure::Error(shown(&*e))),
+        Ok(Err(join)) if join.is_panic() => Err(Failure::Error("remedy panicked".into())),
+        Ok(Err(join)) => Err(Failure::Error(join.to_string())),
+        Err(_) => Err(Failure::Overran(task)),
+    }
+}
+
+/// What the watcher of an apply that overran needs of the executor.
+struct Late {
+    state: Arc<Mutex<State>>,
+    remedies: Arc<HashMap<String, Remedy>>,
+    kill: Arc<AtomicBool>,
+    timeout: Duration,
+    patient: String,
+}
+
+impl Late {
+    /// The apply that overran under `r` has ended, with `undo` if it
+    /// completed. Its undo is kept for the healer's rollback; if its result
+    /// was undelivered meanwhile, it is rolled back here instead (not with
+    /// the kill switch on).
+    async fn landed(self, r: String, remedy: String, undo: Option<Undo>) {
+        let mut st = self.state.lock().await;
+        let undelivered = st.late.remove(&r).unwrap_or(false);
+        let Some(undo) = undo else {
+            return;
+        };
+        if !undelivered {
+            st.keep(r.clone(), remedy.clone(), undo, SystemTime::now());
+            tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
+                "heals: remedy completed after its deadline; its undo is kept");
+            return;
+        }
+        let rollback = self.remedies.get(&remedy).and_then(|x| x.rollback.clone());
+        match rollback {
+            Some(_) if self.kill.load(Ordering::SeqCst) => {
+                st.keep(r.clone(), remedy, undo, SystemTime::now());
+                tracing::warn!(undo_ref = %r, patient = %self.patient,
+                    "heals: undelivered step completed late; not rolled back: the kill switch is on");
+            }
+            Some(rb) => {
+                let outcome = guarded(self.timeout, move || rb(undo)).await;
+                tracing::warn!(undo_ref = %r, patient = %self.patient, ok = outcome.is_ok(),
+                    "heals: undelivered step completed late; rolled back here");
+            }
+            None => {}
         }
     }
 }
@@ -587,6 +709,67 @@ mod tests {
             .await;
         assert_eq!(res.outcome, Outcome::Failed as i32);
         assert!(res.detail.contains("panicked"), "{}", res.detail);
+    }
+
+    /// An apply that overruns its deadline is reported FAILED with an
+    /// undo_ref; if it still completes, its undo is kept under that ref, or,
+    /// once its result was undelivered, rolled back here as it lands.
+    #[tokio::test]
+    async fn an_apply_that_overruns_keeps_its_undo_if_it_completes() {
+        let count = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (c1, c2) = (count.clone(), count.clone());
+        let slow = Remedy::new("slow", "d")
+            .apply(move |_p| {
+                let c = c1.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(undo(1_u8))
+                }
+            })
+            .rollback(move |_u| {
+                let c = c2.clone();
+                async move {
+                    c.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("slow".to_string(), slow)])),
+            "p".into(),
+            6,
+            Duration::from_millis(100),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let step = TreatmentStep {
+            remedy: "slow".into(),
+            ..apply()
+        };
+        let run = || async {
+            let mut st = exec.state.lock().await;
+            exec.run(&mut st, &step, Params::default()).await
+        };
+        let res = run().await;
+        assert_eq!(res.outcome, Outcome::Failed as i32);
+        assert!(res.detail.contains("overran"), "{}", res.detail);
+        assert!(!res.undo_ref.is_empty());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(exec.state.lock().await.undo.contains_key(&res.undo_ref));
+
+        // Undelivered while it still runs: rolled back as it lands.
+        let res = run().await;
+        exec.undelivered(res.clone()).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "the late apply stayed applied"
+        );
+        let st = exec.state.lock().await;
+        assert!(!st.undo.contains_key(&res.undo_ref) && st.late.is_empty());
     }
 
     /// An error whose Display panics.

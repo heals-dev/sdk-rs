@@ -73,7 +73,13 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   same deadline as the remedy: one that hangs or panics refuses only that
   step (`invalid_params`). A remedy runs in its own task with a deadline
   (10 s): a panic or an overrun is reported as a failure, never a crash of
-  your service. Undo data stays here, behind a single-use reference, which
+  your service. An apply that overruns is reported FAILED with an undo_ref
+  and keeps running (an abort can't stop `spawn_blocking` work it started);
+  if it still completes, its undo is kept under that ref so the healer can
+  roll it back, or, when its result never reached the healer, it is rolled
+  back here as it lands. It may overlap with the next step, so make such
+  work check for cancellation itself. A remedy that can't be undone is
+  aborted at its deadline instead. Undo data stays here, behind a single-use reference, which
   is used up when its rollback starts, so even a rollback that fails or
   overruns never runs twice.
   At most 1000 undo values are kept (`MAX_UNDO`), each for at most 24 hours
@@ -95,7 +101,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   as a warning, and rolls an applied step back here at once, with the
   remedy's deadline (the undo is used up), unless the kill switch is on.
 - **Params arrive as JSON:** a `serde_json` object; numbers are `f64`.
-  Remedies are async; do blocking work with `tokio::task::spawn_blocking`.
+  Remedies are async; do blocking work with `tokio::task::spawn_blocking`
+  (it outlives the deadline: see above).
 
 Without `healer_keys` the probe reports signals but runs nothing.
 
