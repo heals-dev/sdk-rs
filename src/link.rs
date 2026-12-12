@@ -418,6 +418,12 @@ impl Link {
         }
     }
 
+    /// Counts a signal dropped as over [`MAX_SIGNAL_BYTES`] before it was
+    /// encoded.
+    pub(crate) fn oversized(&self) {
+        self.lock().dropped += 1;
+    }
+
     pub(crate) fn status(&self) -> Status {
         let st = self.lock();
         Status {

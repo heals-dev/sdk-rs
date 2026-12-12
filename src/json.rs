@@ -54,6 +54,40 @@ pub fn within_depth(m: &Map<String, Json>, max: usize) -> bool {
     max > 0 && m.values().all(|v| ok(v, max - 1))
 }
 
+/// Whether the object `m` surely encodes, as a Struct, to more than `limit`
+/// bytes. It counts a lower bound (every value at least 2 bytes, every key
+/// and string its length) and stops as soon as that passes `limit`, so data
+/// far too large to send costs about `limit / 2` steps here, not a full
+/// conversion.
+pub fn larger_than(m: &Map<String, Json>, limit: usize) -> bool {
+    fn add(v: &Json, left: &mut usize) -> bool {
+        let own = match v {
+            Json::String(s) => s.len(),
+            _ => 0,
+        };
+        let Some(rest) = left.checked_sub(2 + own) else {
+            return true;
+        };
+        *left = rest;
+        match v {
+            Json::Array(a) => a.iter().any(|v| add(v, left)),
+            Json::Object(o) => fields(o, left),
+            _ => false,
+        }
+    }
+    fn fields(o: &Map<String, Json>, left: &mut usize) -> bool {
+        o.iter().any(|(k, v)| match left.checked_sub(k.len()) {
+            Some(rest) => {
+                *left = rest;
+                add(v, left)
+            }
+            None => true,
+        })
+    }
+    let mut left = limit;
+    fields(m, &mut left)
+}
+
 fn to_value(v: &Json) -> Value {
     let kind = match v {
         Json::Null => Kind::NullValue(0),
@@ -79,6 +113,24 @@ mod tests {
         let m = j.as_object().unwrap().clone();
         assert_eq!(from_struct(Some(&to_struct(&m))), m);
         assert!(from_struct(None).is_empty());
+    }
+
+    /// The lower bound never exceeds the encoded size, and passes the limit
+    /// for data far over it.
+    #[test]
+    fn larger_than_is_a_lower_bound() {
+        let samples = [
+            serde_json::json!({}),
+            serde_json::json!({"a": null, "bb": [null, true, 1.5, "xyz", {"c": []}]}),
+            serde_json::json!({"l": vec![serde_json::Value::Null; 1000]}),
+        ];
+        for j in samples {
+            let m = j.as_object().unwrap();
+            let size = prost::Message::encoded_len(&to_struct(m));
+            assert!(!larger_than(m, size), "{j}");
+        }
+        let huge = serde_json::json!({"l": vec![serde_json::Value::Null; 1_000_000]});
+        assert!(larger_than(huge.as_object().unwrap(), 64 << 10));
     }
 
     /// A healer can send a Value with no kind set (a map entry without a

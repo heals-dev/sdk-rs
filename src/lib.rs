@@ -194,12 +194,16 @@ impl Probe {
         }
     }
 
-    /// Reports a signal; it goes out in the next batch.
+    /// Reports a signal; it goes out in the next batch. One over
+    /// [`MAX_SIGNAL_BYTES`] encoded is dropped and counted.
     pub fn signal(&self, s: Signal) -> Result<(), Error> {
         let wire = s.wire(&self.cfg.patient)?;
         let running = lock(&self.running);
         let r = running.as_ref().ok_or(Error::NotStarted)?;
-        r.link.enqueue(wire);
+        match wire {
+            Some(wire) => r.link.enqueue(wire),
+            None => r.link.oversized(),
+        }
         Ok(())
     }
 

@@ -136,9 +136,14 @@ async fn an_oversized_signal_is_dropped_when_reported() {
     probe
         .signal(Signal::new("log", "w").data("line", big))
         .unwrap();
+    // Many small elements too: they are counted, not converted.
+    let many = vec![serde_json::Value::Null; 1_000_000];
+    probe
+        .signal(Signal::new("log", "w").data("list", many))
+        .unwrap();
     probe.signal(Signal::new("log", "w")).unwrap();
     let st = probe.status();
-    assert_eq!((st.buffered, st.dropped), (1, 1));
+    assert_eq!((st.buffered, st.dropped), (1, 2));
 }
 
 #[test]

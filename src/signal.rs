@@ -63,7 +63,10 @@ impl Signal {
         self
     }
 
-    pub(crate) fn wire(&self, patient: &str) -> Result<pb::Signal, Error> {
+    /// The signal as sent, or `None` when its data surely encodes to more
+    /// than [`crate::MAX_SIGNAL_BYTES`]: it would be dropped, so it isn't
+    /// converted at all.
+    pub(crate) fn wire(&self, patient: &str) -> Result<Option<pb::Signal>, Error> {
         if self.kind.is_empty() || self.source.is_empty() {
             return Err(Error::Signal("a signal needs a kind and a source".into()));
         }
@@ -71,6 +74,9 @@ impl Signal {
             return Err(Error::Signal(format!(
                 "data nests deeper than {MAX_DATA_DEPTH} levels"
             )));
+        }
+        if json::larger_than(&self.data, crate::MAX_SIGNAL_BYTES) {
+            return Ok(None);
         }
         let severity = match self.severity {
             Severity::Debug => pb::Severity::Debug,
@@ -86,7 +92,7 @@ impl Signal {
             json::no_nul(&self.source),
             json::no_nul(&self.subject),
         );
-        Ok(pb::Signal {
+        Ok(Some(pb::Signal {
             id: crate::new_id(),
             r#type: format!("heals.signal.{kind}"),
             time: Some(self.at.unwrap_or_else(SystemTime::now).into()),
@@ -96,7 +102,7 @@ impl Signal {
             fingerprint: fingerprint::of(patient, &kind, &source, &subject),
             source,
             subject,
-        })
+        }))
     }
 }
 
@@ -112,6 +118,7 @@ mod tests {
             .data("re\0ason", "bad\0input")
             .data("deep", serde_json::json!({"k\0": ["x\0"]}))
             .wire("p")
+            .unwrap()
             .unwrap();
         let text = format!("{s:?}");
         assert!(!text.contains("\\0"), "{text}");
