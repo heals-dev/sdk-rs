@@ -335,7 +335,7 @@ impl Executor {
                 }
             }
         }
-        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        kept.sort_by_key(|k| std::cmp::Reverse(k.0));
         for (_, res) in kept {
             // Read after the lock wait: a running step may have held it for
             // its deadline, and the switch may have been turned on meanwhile.
