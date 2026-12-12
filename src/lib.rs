@@ -52,7 +52,8 @@ pub struct Config {
     pub allow_ed25519: bool,
     /// Start with treatments refused.
     pub kill_switch: bool,
-    /// Local rate limit for treatment steps.
+    /// Local rate limit for treatment steps. 0 refuses every step
+    /// (`rate_limited`).
     pub max_treatments_per_minute: usize,
     /// Deadline for one remedy.
     pub remedy_timeout: Duration,
@@ -162,7 +163,7 @@ impl Probe {
             allowed,
             remedies,
             self.cfg.patient.clone(),
-            self.cfg.max_treatments_per_minute.max(1),
+            self.cfg.max_treatments_per_minute,
             self.cfg.remedy_timeout,
             self.kill.clone(),
         ));

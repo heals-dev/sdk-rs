@@ -824,6 +824,16 @@ async fn steps_refused_by_validate_count_against_the_rate_limit() {
     h.stop().await;
 }
 
+/// A rate limit of 0 refuses every step: it is not raised to 1.
+#[tokio::test]
+async fn a_rate_limit_of_zero_refuses_every_step() {
+    let (mut h, _probe, key, count) = treated_probe(|c| c.max_treatments_per_minute = 0).await;
+    let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    assert_eq!(r.reject_reason, RejectReason::RateLimited as i32, "{r:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    h.stop().await;
+}
+
 /// The reconnect backoff starts over after a session that reached Welcome:
 /// a disconnect late in the life of the probe costs the minimum, not the
 /// maximum.
