@@ -121,12 +121,24 @@ impl Signal {
 /// (0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z).
 const TIMESTAMP_SECONDS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
 
+/// Further from the epoch than any Timestamp can be (about 9,500 years):
+/// a time this far isn't converted at all, since the conversion panics on
+/// one 2^63 seconds or more before the epoch.
+const FAR: std::time::Duration = std::time::Duration::from_secs(300_000_000_000);
+
 /// `at` as a Timestamp; now when it is unset or out of range, so one bad
-/// event time can't make the signal, or its batch, unusable for the healer.
+/// event time can't make the signal, or its batch, unusable for the healer
+/// (or panic).
 fn timestamp(at: Option<SystemTime>) -> prost_types::Timestamp {
-    at.map(prost_types::Timestamp::from)
-        .filter(|t| TIMESTAMP_SECONDS.contains(&t.seconds))
-        .unwrap_or_else(|| SystemTime::now().into())
+    at.filter(|t| {
+        let off = t
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_else(|e| e.duration());
+        off < FAR
+    })
+    .map(prost_types::Timestamp::from)
+    .filter(|t| TIMESTAMP_SECONDS.contains(&t.seconds))
+    .unwrap_or_else(|| SystemTime::now().into())
 }
 
 #[cfg(test)]
@@ -175,7 +187,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        for at in [UNIX_EPOCH + year * 9000, UNIX_EPOCH - year * 2000] {
+        // Also one 2^63 s before the epoch, whose conversion panics.
+        let mut far = vec![UNIX_EPOCH + year * 9000, UNIX_EPOCH - year * 2000];
+        far.extend(UNIX_EPOCH.checked_sub(Duration::from_secs(1 << 63)));
+        for at in far {
             let secs = sent(at);
             assert!(secs >= before && secs < before + 60, "{secs}");
         }
