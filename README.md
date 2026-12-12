@@ -68,7 +68,10 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   A batch carries at most 1 MiB; a signal over 64 KiB encoded is dropped and
   counted when it is reported, never buffered. When `max_buffer` signals
   wait, the one dropped (and counted) is the oldest of the fingerprint with
-  the most buffered, so a flood of one incident can't push out the others.
+  the most buffered, within the kind and source with the most, so a flood
+  of one incident can't push out the others, and one whose subject varies
+  (a client's input in it) pushes out only signals of its own kind and
+  source. Keep a client's input out of the kind and source.
   Buffered signals and pending
   batches are held encoded, so the memory they take is bounded by
   `max_buffer` × 64 KiB and `max_pending` × 1 MiB, however much compact

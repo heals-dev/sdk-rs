@@ -30,7 +30,9 @@ pub struct Signal {
 }
 
 impl Signal {
-    /// A signal of `kind` (crash, vital, telemetry, log, …) from `source`.
+    /// A signal of `kind` (crash, vital, telemetry, log, …) from `source`:
+    /// names from the code, not a client's input (see the README on the
+    /// buffer).
     pub fn new(kind: impl Into<String>, source: impl Into<String>) -> Self {
         Signal {
             kind: kind.into(),

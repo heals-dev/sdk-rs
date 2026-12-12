@@ -250,14 +250,25 @@ pub(crate) struct Link {
 /// Buffered signals, oldest first, as encoded, so memory is bounded by
 /// their encoded size (decoded, compact data can take many times more).
 /// Past its bound the signal dropped is the oldest of the fingerprint with
-/// the most signals buffered (the oldest overall among equals): one noisy
-/// incident, say an error a remote client can trigger at will, can't push
-/// out the signals of other incidents.
+/// the most signals buffered, within the kind and source with the most (the
+/// oldest among equals): one noisy incident, say an error a remote client
+/// can trigger at will, can't push out the signals of other incidents, and
+/// one whose subject varies (a client's input in it) pushes out only
+/// signals of its own kind and source.
 #[derive(Default)]
 struct Buffer {
-    signals: VecDeque<(String, Vec<u8>)>,
+    /// Each signal's fingerprint, kind and source (see [`source_of`]), and
+    /// encoding.
+    signals: VecDeque<(String, String, Vec<u8>)>,
     /// How many signals of each fingerprint are buffered.
     counts: HashMap<String, usize>,
+    /// How many of each kind and source.
+    sources: HashMap<String, usize>,
+}
+
+/// A signal's kind and source, as one key.
+fn source_of(s: &pb::Signal) -> String {
+    format!("{}\0{}", s.r#type, s.source)
 }
 
 impl Buffer {
@@ -267,30 +278,37 @@ impl Buffer {
 
     /// The encoded size of the oldest signal.
     fn front_len(&self) -> Option<usize> {
-        self.signals.front().map(|(_, s)| s.len())
+        self.signals.front().map(|(_, _, s)| s.len())
     }
 
-    fn push_back(&mut self, fingerprint: String, encoded: Vec<u8>) {
-        *self.counts.entry(fingerprint.clone()).or_default() += 1;
-        self.signals.push_back((fingerprint, encoded));
+    fn push_back(&mut self, fingerprint: String, source: String, encoded: Vec<u8>) {
+        self.count(&fingerprint, &source);
+        self.signals.push_back((fingerprint, source, encoded));
     }
 
-    fn push_front(&mut self, fingerprint: String, encoded: Vec<u8>) {
-        *self.counts.entry(fingerprint.clone()).or_default() += 1;
-        self.signals.push_front((fingerprint, encoded));
+    fn push_front(&mut self, fingerprint: String, source: String, encoded: Vec<u8>) {
+        self.count(&fingerprint, &source);
+        self.signals.push_front((fingerprint, source, encoded));
     }
 
     fn pop_front(&mut self) -> Option<Vec<u8>> {
-        let (fingerprint, encoded) = self.signals.pop_front()?;
-        self.forget(&fingerprint);
+        let (fingerprint, source, encoded) = self.signals.pop_front()?;
+        self.forget(&fingerprint, &source);
         Some(encoded)
     }
 
-    fn forget(&mut self, fingerprint: &str) {
-        if let Some(n) = self.counts.get_mut(fingerprint) {
-            *n -= 1;
-            if *n == 0 {
-                self.counts.remove(fingerprint);
+    fn count(&mut self, fingerprint: &str, source: &str) {
+        *self.counts.entry(fingerprint.to_string()).or_default() += 1;
+        *self.sources.entry(source.to_string()).or_default() += 1;
+    }
+
+    fn forget(&mut self, fingerprint: &str, source: &str) {
+        for (map, key) in [(&mut self.counts, fingerprint), (&mut self.sources, source)] {
+            if let Some(n) = map.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(key);
+                }
             }
         }
     }
@@ -300,14 +318,27 @@ impl Buffer {
     fn trim(&mut self, max: usize) -> u64 {
         let mut dropped = 0;
         while self.signals.len() > max {
-            let most = self.counts.values().copied().max().unwrap_or(0);
+            let most = self.sources.values().copied().max().unwrap_or(0);
+            let source = self
+                .signals
+                .iter()
+                .find(|(_, s, _)| self.sources.get(s) == Some(&most))
+                .map(|(_, s, _)| s.clone())
+                .unwrap_or_default();
+            let top = self
+                .signals
+                .iter()
+                .filter(|(_, s, _)| *s == source)
+                .filter_map(|(f, _, _)| self.counts.get(f).copied())
+                .max()
+                .unwrap_or(0);
             let at = self
                 .signals
                 .iter()
-                .position(|(f, _)| self.counts.get(f) == Some(&most))
+                .position(|(f, s, _)| *s == source && self.counts.get(f) == Some(&top))
                 .unwrap_or(0);
-            if let Some((fingerprint, _)) = self.signals.remove(at) {
-                self.forget(&fingerprint);
+            if let Some((fingerprint, source, _)) = self.signals.remove(at) {
+                self.forget(&fingerprint, &source);
             }
             dropped += 1;
         }
@@ -548,7 +579,8 @@ impl Link {
     }
 
     /// Buffers a signal; when the buffer is full, the oldest signal of the
-    /// fingerprint with the most buffered is dropped (see [`Buffer`]). A signal
+    /// fingerprint with the most buffered, within the kind and source with
+    /// the most, is dropped (see [`Buffer`]). A signal
     /// over [`MAX_SIGNAL_BYTES`] is dropped and counted here, not kept until
     /// the healer is reachable.
     pub(crate) fn enqueue(&self, s: pb::Signal) {
@@ -558,7 +590,8 @@ impl Link {
             st.dropped += 1;
             return;
         }
-        st.buf.push_back(s.fingerprint, encoded);
+        let source = source_of(&s);
+        st.buf.push_back(s.fingerprint, source, encoded);
         st.dropped += st.buf.trim(self.cfg.max_buffer);
     }
 
@@ -944,7 +977,8 @@ impl Link {
         let mut st = self.lock();
         for s in batch.signals.into_iter().rev() {
             let encoded = s.encode_to_vec();
-            st.buf.push_front(s.fingerprint, encoded);
+            let source = source_of(&s);
+            st.buf.push_front(s.fingerprint, source, encoded);
         }
         st.dropped += batch.dropped;
         st.dropped += st.buf.trim(self.cfg.max_buffer);
@@ -1302,6 +1336,32 @@ mod tests {
         assert_eq!(st.buf.len(), 3);
     }
 
+    /// A flood whose subject varies (each signal its own fingerprint) drops
+    /// signals of its own kind and source, not other incidents waiting.
+    #[test]
+    fn a_flood_with_varying_subjects_keeps_other_sources() {
+        let l = link(10);
+        let sig = |fp: &str, kind: &str, source: &str| pb::Signal {
+            fingerprint: fp.into(),
+            r#type: kind.into(),
+            source: source.into(),
+            ..Default::default()
+        };
+        l.enqueue(sig("critical", "heals.signal.crash", "payments"));
+        l.enqueue(sig("other", "heals.signal.error", "orders"));
+        l.enqueue(sig("same-source", "heals.signal.error", "api"));
+        for i in 0..100 {
+            l.enqueue(sig(&format!("noise-{i}"), "heals.signal.crash", "api"));
+        }
+        let mut st = l.lock();
+        assert_eq!((st.buf.len(), st.dropped), (10, 93));
+        for kept in ["critical", "other", "same-source", "noise-99"] {
+            assert_eq!(st.buf.counts.get(kept), Some(&1), "{kept}");
+        }
+        while st.buf.pop_front().is_some() {}
+        assert!(st.buf.counts.is_empty() && st.buf.sources.is_empty());
+    }
+
     #[test]
     fn batches_are_bounded_in_bytes() {
         let big = |n: usize| pb::Signal {
@@ -1322,11 +1382,14 @@ mod tests {
             awaiting: None,
             held: Vec::new(),
         };
-        st.buf
-            .push_back(String::new(), big(MAX_SIGNAL_BYTES + 1).encode_to_vec());
+        st.buf.push_back(
+            String::new(),
+            String::new(),
+            big(MAX_SIGNAL_BYTES + 1).encode_to_vec(),
+        );
         for _ in 0..20 {
             st.buf
-                .push_back(String::new(), big(60 << 10).encode_to_vec());
+                .push_back(String::new(), String::new(), big(60 << 10).encode_to_vec());
         }
         let first = take(&mut st, 500);
         assert_eq!(st.dropped, 1);
