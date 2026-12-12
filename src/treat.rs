@@ -237,6 +237,9 @@ impl Executor {
             params.as_ref(),
         ) && let Err(e) = validated(self.timeout, check, p.clone()).await
         {
+            // It counts against the rate limit: a refused validate is work
+            // (and may hold a blocking thread to its deadline) too.
+            guard.recent.push(now);
             self.refused(Reason::InvalidParams, &crate::logged(&e));
             return rejected(env, Some(step), Reason::InvalidParams);
         }

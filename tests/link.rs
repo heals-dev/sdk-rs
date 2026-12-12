@@ -357,13 +357,14 @@ async fn each_check_refuses_and_nothing_runs() {
         Outcome::Applied as i32
     );
     refused(treat(&mut h, once).await, RejectReason::Replay);
-    treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    // The limit of 3 a minute: the step refused by validate, the one
+    // applied, and one more.
     treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
     refused(
         treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await,
         RejectReason::RateLimited,
     );
-    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
     h.stop().await;
 }
 
@@ -790,6 +791,35 @@ async fn replays_count_towards_the_unverified_refusal_gate() {
         assert_eq!(r.reject_reason, RejectReason::Replay as i32, "{r:?}");
     }
     let r = treat(&mut h, env).await;
+    assert_eq!(r.reject_reason, RejectReason::RateLimited as i32, "{r:?}");
+    h.stop().await;
+}
+
+/// A step refused by the remedy's own validate counts against the rate
+/// limit: validating is work too.
+#[tokio::test]
+async fn steps_refused_by_validate_count_against_the_rate_limit() {
+    let mut h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.max_treatments_per_minute = 2;
+    let probe = Probe::new(cfg).unwrap();
+    probe
+        .remedy(
+            Remedy::new("never", "Its validate refuses everything.")
+                .reversibility(heals::Reversibility::ForwardOnly)
+                .validate(|_| Err("no".into()))
+                .apply(|_| async { Ok(undo(())) }),
+        )
+        .unwrap();
+    probe.start();
+    ready(&probe).await;
+    for _ in 0..2 {
+        let r = treat(&mut h, Step::apply("never").sign(&key.sk)).await;
+        assert_eq!(r.reject_reason, RejectReason::InvalidParams as i32);
+    }
+    let r = treat(&mut h, Step::apply("never").sign(&key.sk)).await;
     assert_eq!(r.reject_reason, RejectReason::RateLimited as i32, "{r:?}");
     h.stop().await;
 }

@@ -67,7 +67,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   still queued when its session ends is refused, never run), a
   registered remedy, the kill switch off
   (`probe.set_kill_switch`, which never waits for a running step; it is read
-  again right before the remedy runs), within the rate limit (6 a minute), and the
+  again right before the remedy runs), within the rate limit (6 a minute; a
+  step refused by `validate` counts against it too), and the
   remedy's own `validate`, which runs on a thread of its own within the
   same deadline as the remedy: one that hangs or panics refuses only that
   step (`invalid_params`). A remedy runs in its own task with a deadline
