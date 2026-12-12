@@ -128,7 +128,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   undo restores the state its apply found. A step is not rolled back here
   once a newer one has applied that was not handed on with it (a step of
   the next session that got to run first): its undo would overwrite that
-  step's effect, so it is logged and left for the healer. A result that was sent but that
+  step's effect, so it is logged and left for the healer. That holds for a
+  step whose remedy overran its deadline and completes later too: it counts
+  from when it started, not from when it completed. A result that was sent but that
   the healer had not yet confirmed reading when the session ended (the
   protocol has no acknowledgement for results; the healer's answer to a
   heartbeat sent after it counts as one) is logged as possibly undelivered,

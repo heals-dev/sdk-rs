@@ -114,9 +114,17 @@ struct State {
     /// highest is the newest apply, even once its undo is forgotten.
     seq: u64,
     /// The undo refs of applies that overran their deadline and may still
-    /// complete: true once their (FAILED) result was undelivered, so the
-    /// undo is rolled back here as it lands instead of kept.
-    late: HashMap<String, bool>,
+    /// complete (see [`Overrun`]).
+    late: HashMap<String, Overrun>,
+}
+
+/// An apply that overran its deadline and may still complete.
+struct Overrun {
+    /// Its (FAILED) result was undelivered, so the undo is rolled back here
+    /// as it lands instead of kept, unless a newer apply was kept since.
+    undelivered: bool,
+    /// `State::seq` when it started: an apply kept since then is newer.
+    started: u64,
 }
 
 struct Seen {
@@ -133,8 +141,17 @@ struct Kept {
 }
 
 impl State {
-    /// Keeps an undo value, forgetting the oldest while at [`MAX_UNDO`].
+    /// Keeps the undo value of a new apply, the newest.
     fn keep(&mut self, r: String, remedy: String, undo: Undo, at: Duration) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.keep_as(r, remedy, undo, at, seq);
+    }
+
+    /// Keeps an undo value under a given `seq`, without counting a new
+    /// apply (for an apply that overran, ordered by when it started),
+    /// forgetting the oldest while at [`MAX_UNDO`].
+    fn keep_as(&mut self, r: String, remedy: String, undo: Undo, at: Duration, seq: u64) {
         while self.undo.len() >= MAX_UNDO {
             let Some(oldest) = self
                 .undo
@@ -146,8 +163,6 @@ impl State {
             };
             self.undo.remove(&oldest);
         }
-        self.seq += 1;
-        let seq = self.seq;
         self.undo.insert(
             r,
             Kept {
@@ -390,8 +405,8 @@ impl Executor {
         for (res, outcome) in todo {
             // An apply that overran and may still complete: rolled back as
             // it lands (see `Late::landed`).
-            if let Some(undelivered) = st.late.get_mut(&res.undo_ref) {
-                *undelivered = true;
+            if let Some(overrun) = st.late.get_mut(&res.undo_ref) {
+                overrun.undelivered = true;
                 tracing::warn!(undo_ref = %res.undo_ref, patient = %self.patient,
                     "heals: undelivered step overran; rolled back here if it completes");
                 continue;
@@ -492,7 +507,14 @@ impl Executor {
                     res.undo_ref = r;
                 }
                 Err(Failure::Overran(task)) if remedy.rollback.is_some() => {
-                    st.late.insert(r.clone(), false);
+                    let started = st.seq;
+                    st.late.insert(
+                        r.clone(),
+                        Overrun {
+                            undelivered: false,
+                            started,
+                        },
+                    );
                     fail(
                         &mut res,
                         format!(
@@ -588,13 +610,41 @@ impl Late {
     /// The apply that overran under `r` has ended, with `undo` if it
     /// completed. Its undo is kept for the healer's rollback; if its result
     /// was undelivered meanwhile, it is rolled back here instead (not with
-    /// the kill switch on).
+    /// the kill switch on). Not once another apply was kept after it
+    /// started: that one ran on the state this one left, and this undo
+    /// would overwrite it. The undo is then kept, ordered by when this
+    /// apply started, so [`Executor::undelivered_all`] sees the other one
+    /// as newer too.
     async fn landed(self, r: String, remedy: String, undo: Option<Undo>) {
         let mut st = self.state.lock().await;
-        let undelivered = st.late.remove(&r).unwrap_or(false);
+        let seq = st.seq;
+        let Overrun {
+            undelivered,
+            started,
+        } = st.late.remove(&r).unwrap_or(Overrun {
+            undelivered: false,
+            started: seq,
+        });
         let Some(undo) = undo else {
             return;
         };
+        if started != seq {
+            st.keep_as(
+                r.clone(),
+                remedy.clone(),
+                undo,
+                (self.clock.mono)(),
+                started,
+            );
+            if undelivered {
+                tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
+                    "heals: undelivered step completed late; not rolled back: a newer step has applied since");
+            } else {
+                tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
+                    "heals: remedy completed after its deadline; its undo is kept");
+            }
+            return;
+        }
         if !undelivered {
             st.keep(r.clone(), remedy.clone(), undo, (self.clock.mono)());
             tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
@@ -1009,6 +1059,86 @@ pub(crate) mod tests {
         exec.undelivered_all(vec![a.clone()]).await;
         assert_eq!(state.load(Ordering::SeqCst), 2, "B's effect was undone");
         // A's undo is still kept: the healer may roll it back itself.
+        assert!(exec.state.lock().await.undo.contains_key(&a.undo_ref));
+    }
+
+    /// An apply that overran and lands after a newer apply was kept is never
+    /// rolled back here over it: not as it lands once undelivered, and not
+    /// when it is handed on as undelivered after it landed.
+    #[tokio::test]
+    async fn a_late_apply_is_not_rolled_back_over_a_newer_apply() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let rolled = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (g, r) = (gate.clone(), rolled.clone());
+        // Waits for the test to let it complete, long past its deadline.
+        let slow = Remedy::new("slow", "d")
+            .apply(move |_p| {
+                let g = g.clone();
+                async move {
+                    g.acquire().await.unwrap().forget();
+                    Ok(undo(1_u8))
+                }
+            })
+            .rollback(move |_u| {
+                let r = r.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        let fast = Remedy::new("fast", "d")
+            .apply(|_p| async { Ok(undo(2_u8)) })
+            .rollback(|_u| async { Ok(()) });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([
+                ("slow".to_string(), slow),
+                ("fast".to_string(), fast),
+            ])),
+            "p".into(),
+            6,
+            Duration::from_millis(20),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let run = |remedy: &str| {
+            let step = TreatmentStep {
+                remedy: remedy.into(),
+                ..apply()
+            };
+            let exec = &exec;
+            async move {
+                let mut st = exec.state.lock().await;
+                exec.run(&mut st, &step, Params::default()).await
+            }
+        };
+        let landed = || async {
+            while !exec.state.lock().await.late.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        // Undelivered while it runs, and a newer apply kept before it lands.
+        let a = run("slow").await;
+        assert!(a.detail.contains("overran"), "{}", a.detail);
+        assert_eq!(run("fast").await.outcome, Outcome::Applied as i32);
+        exec.undelivered_all(vec![a.clone()]).await;
+        gate.add_permits(1);
+        landed().await;
+        assert_eq!(rolled.load(Ordering::SeqCst), 0, "rolled back as it landed");
+        assert!(exec.state.lock().await.undo.contains_key(&a.undo_ref));
+
+        // Landed (after a newer apply) before it is handed on.
+        let a = run("slow").await;
+        assert_eq!(run("fast").await.outcome, Outcome::Applied as i32);
+        gate.add_permits(1);
+        landed().await;
+        exec.undelivered_all(vec![a.clone()]).await;
+        assert_eq!(
+            rolled.load(Ordering::SeqCst),
+            0,
+            "rolled back as the newest"
+        );
         assert!(exec.state.lock().await.undo.contains_key(&a.undo_ref));
     }
 
