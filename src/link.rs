@@ -191,21 +191,31 @@ struct Results {
     exec: Arc<Executor>,
 }
 
-impl Drop for Results {
-    fn drop(&mut self) {
+impl Results {
+    /// The session is lost: the receiver is closed first, so a step still
+    /// waiting for the executor sees its session gone and is refused, never
+    /// run; then `first` (a result whose send failed) and every result still
+    /// queued go to the executor as undelivered, in one task (rolled back
+    /// newest first), which the link does not wait for.
+    fn lose(&mut self, first: Option<pb::TreatmentResult>) {
         self.rx.close();
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let mut left = Vec::new();
+        let mut left: Vec<_> = first.into_iter().collect();
         while let Ok(res) = self.rx.try_recv() {
             left.push(res);
         }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         if !left.is_empty() {
-            // One task for all: rolled back newest first.
             let exec = self.exec.clone();
             rt.spawn(async move { exec.undelivered_all(left).await });
         }
+    }
+}
+
+impl Drop for Results {
+    fn drop(&mut self) {
+        self.lose(None);
     }
 }
 
@@ -441,7 +451,7 @@ impl Link {
                 Some(res) = results.rx.recv() => {
                     // Not in the stream's queue: it never reached the healer.
                     if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(res.clone()))).await {
-                        self.exec.undelivered(res).await;
+                        results.lose(Some(res));
                         return Down::Lost(e);
                     }
                 }
@@ -895,6 +905,27 @@ mod tests {
         assert_eq!(sends, MAX_BATCH_SENDS);
         let st = l.status();
         assert_eq!((st.pending, st.dropped), (0, 1));
+    }
+
+    /// When a result can't be sent, the results channel is closed before
+    /// anything is handed on: steps waiting for the executor then see their
+    /// session gone (and are refused) instead of running.
+    #[tokio::test]
+    async fn a_lost_session_closes_its_results_first() {
+        let l = link(10);
+        let (rtx, rx) = mpsc::channel(8);
+        let mut results = Results {
+            rx,
+            exec: l.exec.clone(),
+        };
+        rtx.send(pb::TreatmentResult::default()).await.unwrap();
+        assert!(!rtx.is_closed());
+        results.lose(Some(pb::TreatmentResult::default()));
+        assert!(
+            rtx.is_closed(),
+            "a waiting step would still see its session live"
+        );
+        assert!(results.rx.try_recv().is_err());
     }
 
     #[test]
