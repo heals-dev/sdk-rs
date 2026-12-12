@@ -70,10 +70,16 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew; a step issued more than 30 s in the
   future, valid for more than 300 s, or issued before the probe last started
-  is expired too), issued for this link's session and not replayed (every
+  is expired too; the start is the wall clock now less the monotonic time
+  since, and the rate windows and undo ages go by the monotonic clock, so a
+  wall clock stepped ahead and corrected, even at start, refuses steps only
+  while it is wrong), issued for this link's session and not replayed (every
   step names the session it was issued for; a restart, stop/start or
   reconnect starts a new one, so a captured step can't run again, and a step
-  still queued when its session ends is refused, never run), a
+  still queued when its session ends is refused, never run; a nonce is kept
+  for 6 minutes of monotonic time, and a step that expires no later than one
+  whose nonce was forgotten is a replay, so no wall-clock step can readmit
+  it), a
   registered remedy, the kill switch off
   (`probe.set_kill_switch`, which never waits for a running step; it is read
   again right before the remedy runs), within the rate limit (6 a minute; a

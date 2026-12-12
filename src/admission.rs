@@ -132,6 +132,12 @@ pub struct Context<'a> {
     /// starts a new session, so a captured step can't run again, whatever its
     /// times say (protocol 1.3). Empty admits nothing.
     pub session_id: &'a str,
+    /// The latest `expires_at` among the steps whose nonce the probe has
+    /// forgotten. A step that expires at or before it is a replay: its nonce
+    /// may have been seen and forgotten. Signed times, never the probe's
+    /// clock, so no clock step can make a forgotten step new. `None` sets no
+    /// bound.
+    pub forgotten_until: Option<SystemTime>,
     pub seen_nonce: &'a dyn Fn(&[u8]) -> bool,
     pub registered: &'a dyn Fn(&str) -> bool,
     pub kill_switch: bool,
@@ -153,6 +159,9 @@ pub fn admit(env: &SignedEnvelope, ctx: Context<'_>) -> Result<TreatmentStep, Re
         Some(Reason::Expired)
     } else if ctx.session_id.is_empty()
         || step.session_id != ctx.session_id
+        || ctx
+            .forgotten_until
+            .is_some_and(|until| expires_at(&step).is_none_or(|e| e <= until))
         || (ctx.seen_nonce)(&step.nonce)
     {
         // Another session (or none) is a replay too (protocol 1.3).
@@ -247,8 +256,16 @@ fn verify_ed25519(public: &[u8], payload: &[u8], sig: &[u8]) -> bool {
         .is_ok_and(|vk| vk.verify_strict(payload, &sig).is_ok())
 }
 
+fn time(ts: &Option<prost_types::Timestamp>) -> Option<SystemTime> {
+    ts.and_then(|t| SystemTime::try_from(t).ok())
+}
+
+/// The step's `expires_at`, when it has one a `SystemTime` can hold.
+pub fn expires_at(step: &TreatmentStep) -> Option<SystemTime> {
+    time(&step.expires_at)
+}
+
 fn fresh(step: &TreatmentStep, now: SystemTime, store_started: Option<SystemTime>) -> bool {
-    let time = |ts: &Option<prost_types::Timestamp>| ts.and_then(|t| SystemTime::try_from(t).ok());
     let (Some(issued), Some(expires)) = (time(&step.issued_at), time(&step.expires_at)) else {
         return false;
     };
@@ -256,14 +273,6 @@ fn fresh(step: &TreatmentStep, now: SystemTime, store_started: Option<SystemTime
         && issued <= now + SKEW
         && expires.duration_since(issued).unwrap_or_default() <= MAX_LIFETIME
         && store_started.is_none_or(|started| issued >= started)
-}
-
-/// When a step's nonce may be forgotten: its expiry plus the skew.
-pub fn nonce_expiry(step: &TreatmentStep) -> SystemTime {
-    step.expires_at
-        .and_then(|ts| SystemTime::try_from(ts).ok())
-        .unwrap_or_else(SystemTime::now)
-        + SKEW
 }
 
 /// Reads the healer's public key files (the format of HealProtocol.Keys:

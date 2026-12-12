@@ -54,30 +54,65 @@ pub(crate) struct Executor {
     per_minute: usize,
     timeout: Duration,
     kill: Arc<AtomicBool>,
-    /// When the nonce store was created: steps issued before it are refused,
-    /// so a restart or stop/start (an empty store) can't readmit a step.
-    started: SystemTime,
+    clock: Clock,
+    /// The monotonic time the executor (its nonce store) was created at.
+    /// Steps issued before it are refused, so a restart or stop/start (an
+    /// empty store) can't readmit a step. The wall time of that moment is
+    /// worked out for each step from the wall clock then (see
+    /// [`Executor::store_started_at`]), so a clock that was wrong at start
+    /// and corrected since doesn't refuse every step.
+    started: Duration,
     /// Shared with the watchers of remedies that overran (see `run`).
     state: Arc<Mutex<State>>,
     /// Steps refused so far, for sampling the refusal log.
     refusals: AtomicU64,
 }
 
+/// The clocks the executor goes by: the wall clock, which signed step times
+/// are compared with, and a monotonic one for everything it keeps for a
+/// while (nonces, the rate windows, undo values). A wall clock stepped
+/// either way (NTP, a VM resume) moves only the freshness check, and only
+/// while it is wrong: nothing the executor keeps holds a wall time.
+#[derive(Clone)]
+pub(crate) struct Clock {
+    pub(crate) wall: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    pub(crate) mono: Arc<dyn Fn() -> Duration + Send + Sync>,
+}
+
+impl Clock {
+    pub(crate) fn system() -> Self {
+        let base = Instant::now();
+        Clock {
+            wall: Arc::new(SystemTime::now),
+            mono: Arc::new(move || base.elapsed()),
+        }
+    }
+}
+
+/// How long a nonce is kept, in monotonic time: longer than any step can be
+/// admissible (issued up to [`admission::SKEW`] ahead, valid for at most
+/// [`admission::MAX_LIFETIME`], accepted [`admission::SKEW`] after it
+/// expires).
+const NONCE_KEPT: Duration =
+    Duration::from_secs(admission::MAX_LIFETIME.as_secs() + 2 * admission::SKEW.as_secs());
+
 #[derive(Default)]
 struct State {
-    /// The latest time a step was handled at. The clock this executor goes
-    /// by never moves back past it: a nonce is forgotten once that time is
-    /// past its expiry, so a wall clock stepped back (NTP, a VM resume) must
-    /// not make its step fresh again.
-    latest: Option<SystemTime>,
-    nonces: HashMap<String, SystemTime>,
-    recent: Vec<SystemTime>,
-    /// When steps were refused for a bad signature, another patient, expiry
-    /// or replay, in the last minute.
-    bad_signatures: Vec<SystemTime>,
+    /// The nonces of steps seen, with when (monotonic) and the step's
+    /// `expires_at`. A nonce is forgotten [`NONCE_KEPT`] after it was seen,
+    /// and its step's expiry raises `forgotten_until`: a step that expires
+    /// at or before it is a replay, whatever the wall clock says.
+    nonces: HashMap<String, Seen>,
+    forgotten_until: Option<SystemTime>,
+    /// When (monotonic) steps counted towards the rate limit came.
+    recent: Vec<Duration>,
+    /// When (monotonic) steps were refused for a bad signature, another
+    /// patient, expiry or replay, in the last minute.
+    bad_signatures: Vec<Duration>,
     /// Bounded by count ([`MAX_UNDO`]) and age ([`UNDO_TTL`]).
     undo: HashMap<String, Kept>,
-    /// Order of insertion into `undo`: the lowest is the oldest.
+    /// The number of applies kept so far, each the `seq` of its undo: the
+    /// highest is the newest apply, even once its undo is forgotten.
     seq: u64,
     /// The undo refs of applies that overran their deadline and may still
     /// complete: true once their (FAILED) result was undelivered, so the
@@ -85,16 +120,22 @@ struct State {
     late: HashMap<String, bool>,
 }
 
+struct Seen {
+    at: Duration,
+    expires: Option<SystemTime>,
+}
+
 struct Kept {
     remedy: String,
     undo: Undo,
-    at: SystemTime,
+    /// When it was kept, monotonic.
+    at: Duration,
     seq: u64,
 }
 
 impl State {
     /// Keeps an undo value, forgetting the oldest while at [`MAX_UNDO`].
-    fn keep(&mut self, r: String, remedy: String, undo: Undo, at: SystemTime) {
+    fn keep(&mut self, r: String, remedy: String, undo: Undo, at: Duration) {
         while self.undo.len() >= MAX_UNDO {
             let Some(oldest) = self
                 .undo
@@ -139,10 +180,30 @@ impl Executor {
             per_minute,
             timeout,
             kill,
-            started: SystemTime::now(),
+            clock: Clock::system(),
+            started: Duration::ZERO,
             state: Arc::new(Mutex::new(State::default())),
             refusals: AtomicU64::new(0),
         }
+    }
+
+    /// The same executor going by `clock`, created at its time now.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Clock) -> Self {
+        self.started = (clock.mono)();
+        self.clock = clock;
+        self
+    }
+
+    fn mono(&self) -> Duration {
+        (self.clock.mono)()
+    }
+
+    /// The wall time the executor was created at, by the wall clock now:
+    /// the monotonic time since taken from it.
+    fn store_started_at(&self, wall: SystemTime) -> SystemTime {
+        wall.checked_sub(self.mono().saturating_sub(self.started))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     }
 
     /// Admits and runs one step for `patient` that arrived on the link session
@@ -165,11 +226,11 @@ impl Executor {
             self.refused(Reason::Replay, "its session ended");
             return rejected(env, None, Reason::Replay);
         }
-        let now = guard
-            .latest
-            .map_or(SystemTime::now(), |t| t.max(SystemTime::now()));
-        guard.latest = Some(now);
-        prune(&mut guard, now);
+        // Step times are compared with the wall clock as it is; whatever is
+        // kept goes by the monotonic one (see `Clock`).
+        let now = (self.clock.wall)();
+        let mono = self.mono();
+        prune(&mut guard, mono);
         // A peer that keeps sending bad signatures gets no more verifying.
         if guard.bad_signatures.len() >= MAX_BAD_SIGNATURES {
             self.refused(Reason::RateLimited, "too many bad signatures");
@@ -204,8 +265,9 @@ impl Executor {
                     allowed_algorithms: self.allowed.as_deref(),
                     patient,
                     now,
-                    store_started_at: Some(self.started),
+                    store_started_at: Some(self.store_started_at(now)),
                     session_id: session,
+                    forgotten_until: st.forgotten_until,
                     seen_nonce: &seen,
                     registered: &registered,
                     kill_switch: self.kill.load(Ordering::SeqCst),
@@ -224,9 +286,13 @@ impl Executor {
         if admission::spends_nonce(&admitted)
             && let Some(s) = decoded
         {
-            guard
-                .nonces
-                .insert(hex::encode(&s.nonce), admission::nonce_expiry(s));
+            guard.nonces.insert(
+                hex::encode(&s.nonce),
+                Seen {
+                    at: mono,
+                    expires: admission::expires_at(s),
+                },
+            );
         }
         let step = match admitted {
             Ok(step) => step,
@@ -241,7 +307,7 @@ impl Executor {
                         | Reason::Expired
                         | Reason::Replay
                 ) {
-                    guard.bad_signatures.push(now);
+                    guard.bad_signatures.push(mono);
                 }
                 self.refused(refusal.reason, "");
                 return rejected(env, refusal.step.map(|s| *s), refusal.reason);
@@ -255,11 +321,11 @@ impl Executor {
         {
             // It counts against the rate limit: a refused validate is work
             // (and may hold a blocking thread to its deadline) too.
-            guard.recent.push(now);
+            guard.recent.push(mono);
             self.refused(Reason::InvalidParams, &crate::logged(&e));
             return rejected(env, Some(step), Reason::InvalidParams);
         }
-        guard.recent.push(now);
+        guard.recent.push(mono);
         // Validation may have taken a while: the switch is read again right
         // before the remedy (or rollback) runs.
         if self.kill.load(Ordering::SeqCst) {
@@ -408,7 +474,7 @@ impl Executor {
             let r = crate::new_id();
             match within(self.timeout, move || apply(params)).await {
                 Ok(undo) => {
-                    st.keep(r.clone(), s.remedy.clone(), undo, SystemTime::now());
+                    st.keep(r.clone(), s.remedy.clone(), undo, self.mono());
                     res.outcome = Outcome::Applied as i32;
                     res.undo_ref = r;
                 }
@@ -423,6 +489,7 @@ impl Executor {
                     res.undo_ref = r.clone();
                     let late = Late {
                         state: self.state.clone(),
+                        clock: self.clock.clone(),
                         remedies: self.remedies.clone(),
                         kill: self.kill.clone(),
                         timeout: self.timeout,
@@ -497,6 +564,7 @@ async fn within<T: Send + 'static>(
 /// What the watcher of an apply that overran needs of the executor.
 struct Late {
     state: Arc<Mutex<State>>,
+    clock: Clock,
     remedies: Arc<HashMap<String, Remedy>>,
     kill: Arc<AtomicBool>,
     timeout: Duration,
@@ -515,7 +583,7 @@ impl Late {
             return;
         };
         if !undelivered {
-            st.keep(r.clone(), remedy.clone(), undo, SystemTime::now());
+            st.keep(r.clone(), remedy.clone(), undo, (self.clock.mono)());
             tracing::warn!(remedy = %crate::logged(&remedy), undo_ref = %r, patient = %self.patient,
                 "heals: remedy completed after its deadline; its undo is kept");
             return;
@@ -523,7 +591,7 @@ impl Late {
         let rollback = self.remedies.get(&remedy).and_then(|x| x.rollback.clone());
         match rollback {
             Some(_) if self.kill.load(Ordering::SeqCst) => {
-                st.keep(r.clone(), remedy, undo, SystemTime::now());
+                st.keep(r.clone(), remedy, undo, (self.clock.mono)());
                 tracing::warn!(undo_ref = %r, patient = %self.patient,
                     "heals: undelivered step completed late; not rolled back: the kill switch is on");
             }
@@ -581,20 +649,23 @@ pub(crate) fn rejected(
     }
 }
 
-fn prune(st: &mut State, now: SystemTime) {
-    st.nonces.retain(|_, until| *until >= now);
-    let in_last_minute = |t: &SystemTime| {
-        now.duration_since(*t)
-            .map(|d| d < Duration::from_secs(60))
-            .unwrap_or(true)
-    };
+/// Forgets what is past its time, by the monotonic clock `mono`. A
+/// forgotten nonce raises `forgotten_until` to its step's expiry.
+fn prune(st: &mut State, mono: Duration) {
+    let mut until = st.forgotten_until;
+    st.nonces.retain(|_, seen| {
+        let keep = mono.saturating_sub(seen.at) <= NONCE_KEPT;
+        if !keep {
+            // A step without an expiry can't be admitted; none to raise.
+            until = until.max(seen.expires);
+        }
+        keep
+    });
+    st.forgotten_until = until;
+    let in_last_minute = |t: &Duration| mono.saturating_sub(*t) < Duration::from_secs(60);
     st.recent.retain(in_last_minute);
     st.bad_signatures.retain(in_last_minute);
-    st.undo.retain(|_, k| {
-        now.duration_since(k.at)
-            .map(|d| d < UNDO_TTL)
-            .unwrap_or(true)
-    });
+    st.undo.retain(|_, k| mono.saturating_sub(k.at) < UNDO_TTL);
 }
 
 #[cfg(test)]
@@ -706,7 +777,7 @@ pub(crate) mod tests {
         // A minute on, signatures are checked again.
         prune(
             &mut *exec.state.lock().await,
-            SystemTime::now() + Duration::from_secs(61),
+            exec.mono() + Duration::from_secs(61),
         );
         assert!(exec.state.lock().await.bad_signatures.is_empty());
     }
@@ -905,13 +976,43 @@ pub(crate) mod tests {
         exec.run(&mut st, &step, p).await
     }
 
-    /// A wall clock stepped back past the time a nonce was forgotten at
-    /// doesn't make its step fresh again: the executor's time never moves
-    /// back.
-    #[tokio::test]
-    async fn a_clock_stepped_back_does_not_readmit_a_forgotten_nonce() {
-        use ed25519_dalek::Signer;
-        let sk = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    /// A clock a test moves: a wall clock and a monotonic one, both set by
+    /// hand.
+    pub(crate) struct Manual {
+        wall: Arc<std::sync::Mutex<SystemTime>>,
+        mono: Arc<std::sync::Mutex<Duration>>,
+    }
+
+    impl Manual {
+        pub(crate) fn new(wall: SystemTime) -> Self {
+            Manual {
+                wall: Arc::new(std::sync::Mutex::new(wall)),
+                mono: Arc::new(std::sync::Mutex::new(Duration::ZERO)),
+            }
+        }
+        pub(crate) fn clock(&self) -> Clock {
+            let (w, m) = (self.wall.clone(), self.mono.clone());
+            Clock {
+                wall: Arc::new(move || *w.lock().unwrap()),
+                mono: Arc::new(move || *m.lock().unwrap()),
+            }
+        }
+        pub(crate) fn set_wall(&self, t: SystemTime) {
+            *self.wall.lock().unwrap() = t;
+        }
+        /// Moves the monotonic clock (and the wall clock with it) on by d.
+        pub(crate) fn advance(&self, d: Duration) {
+            *self.mono.lock().unwrap() += d;
+            *self.wall.lock().unwrap() += d;
+        }
+    }
+
+    const SIGNER: [u8; 32] = [7; 32];
+
+    /// An executor with a "bump" remedy that admits Ed25519 steps signed
+    /// with [`SIGNER`], going by `clock`.
+    fn signed_executor(clock: Clock) -> Executor {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&SIGNER);
         let key = Key {
             algorithm: admission::ED25519.into(),
             public: sk.verifying_key().to_bytes().to_vec(),
@@ -919,46 +1020,104 @@ pub(crate) mod tests {
         let bump = Remedy::new("bump", "d")
             .apply(|_p| async { Ok(undo(1_u8)) })
             .rollback(|_u| async { Ok(()) });
-        let exec = Executor::new(
+        Executor::new(
             HashMap::from([("k".to_string(), key)]),
             Some(vec![admission::ED25519.into()]),
             Arc::new(HashMap::from([("bump".to_string(), bump)])),
             "p".into(),
-            6,
+            100,
             Duration::from_secs(1),
             Arc::new(AtomicBool::new(false)),
-        );
-        let now = SystemTime::now();
+        )
+        .with_clock(clock)
+    }
+
+    /// A signed apply of "bump" for patient "p" on session "s", issued at
+    /// `issued` and valid for 10 s.
+    fn signed(issued: SystemTime, nonce: u8) -> SignedEnvelope {
+        use ed25519_dalek::Signer;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&SIGNER);
         let step = TreatmentStep {
             patient: "p".into(),
             session_id: "s".into(),
-            nonce: vec![1; 16],
-            issued_at: Some(now.into()),
-            expires_at: Some((now + Duration::from_secs(10)).into()),
+            nonce: vec![nonce; 16],
+            issued_at: Some(issued.into()),
+            expires_at: Some((issued + Duration::from_secs(10)).into()),
             ..apply()
         };
         let payload = step.encode_to_vec();
-        let env = SignedEnvelope {
+        SignedEnvelope {
             signature: sk.sign(&payload).to_bytes().to_vec(),
             payload,
             key_id: "k".into(),
             algorithm: admission::ED25519.into(),
-        };
-        // The step ran, and later its nonce was forgotten at a time past
-        // its expiry; then the clock stepped back to now.
+        }
+    }
+
+    /// A step that ran is a replay once its nonce is forgotten, whatever
+    /// the wall clock says then: here it is still within the step's times
+    /// (a clock stepped back past them would read the same).
+    #[tokio::test]
+    async fn a_forgotten_nonce_never_readmits_its_step() {
+        let t0 = SystemTime::now();
+        let clock = Manual::new(t0);
+        let exec = signed_executor(clock.clock());
+        let env = signed(t0, 1);
         assert_eq!(
             exec.handle("p", "s", &env, || true).await.outcome,
             Outcome::Applied as i32
         );
-        {
-            let mut st = exec.state.lock().await;
-            let later = now + Duration::from_secs(120);
-            prune(&mut st, later);
-            assert!(st.nonces.is_empty());
-            st.latest = Some(later);
-        }
+        clock.advance(NONCE_KEPT + Duration::from_secs(1));
+        clock.set_wall(t0);
+        prune(&mut *exec.state.lock().await, exec.mono());
+        assert!(exec.state.lock().await.nonces.is_empty());
         let again = exec.handle("p", "s", &env, || true).await;
-        assert_eq!(reason(&again), pb::RejectReason::Expired, "{again:?}");
+        assert_eq!(reason(&again), pb::RejectReason::Replay, "{again:?}");
+    }
+
+    /// One reading of a wall clock stepped far ahead doesn't outlast its
+    /// correction: steps handled meanwhile are refused (expired), but once
+    /// the clock is right and the minute of their refusals has passed, a
+    /// fresh step runs.
+    #[tokio::test]
+    async fn a_wall_clock_stepped_ahead_and_back_does_not_lock_treatments_out() {
+        let t0 = SystemTime::now();
+        let clock = Manual::new(t0);
+        let exec = signed_executor(clock.clock());
+        clock.set_wall(t0 + Duration::from_secs(365 * 24 * 3600));
+        for n in 0..MAX_BAD_SIGNATURES as u8 {
+            let r = exec.handle("p", "s", &signed(t0, n), || true).await;
+            assert_eq!(reason(&r), pb::RejectReason::Expired);
+        }
+        clock.set_wall(t0);
+        clock.advance(Duration::from_secs(61));
+        let r = exec
+            .handle("p", "s", &signed(t0 + Duration::from_secs(61), 100), || {
+                true
+            })
+            .await;
+        assert_eq!(r.outcome, Outcome::Applied as i32, "{r:?}");
+    }
+
+    /// A probe started while the wall clock was ahead takes steps once the
+    /// clock is corrected: when it started is worked out from the monotonic
+    /// time since, not kept as the wrong wall time.
+    #[tokio::test]
+    async fn a_probe_started_with_the_clock_ahead_takes_steps_once_it_is_corrected() {
+        let t0 = SystemTime::now();
+        let clock = Manual::new(t0 + Duration::from_secs(3600));
+        let exec = signed_executor(clock.clock());
+        clock.set_wall(t0);
+        clock.advance(Duration::from_secs(5));
+        let r = exec
+            .handle("p", "s", &signed(t0 + Duration::from_secs(5), 1), || true)
+            .await;
+        assert_eq!(r.outcome, Outcome::Applied as i32, "{r:?}");
+        // A step issued before it started is still refused.
+        let r = exec
+            .handle("p", "s", &signed(t0 - Duration::from_secs(1), 2), || true)
+            .await;
+        assert_eq!(reason(&r), pb::RejectReason::Expired);
     }
 
     /// An error whose Display panics.
@@ -1106,12 +1265,9 @@ pub(crate) mod tests {
         assert!(st.undo.contains_key(&refs[1]));
         assert!(st.undo.contains_key(&refs[MAX_UNDO]));
 
-        prune(
-            &mut st,
-            SystemTime::now() + UNDO_TTL - Duration::from_secs(60),
-        );
+        prune(&mut st, exec.mono() + UNDO_TTL - Duration::from_secs(60));
         assert_eq!(st.undo.len(), MAX_UNDO);
-        prune(&mut st, SystemTime::now() + UNDO_TTL);
+        prune(&mut st, exec.mono() + UNDO_TTL);
         assert!(st.undo.is_empty());
     }
 }

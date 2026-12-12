@@ -150,6 +150,7 @@ fn admission_order() {
                 now: parse_time(&cx.now),
                 store_started_at: Some(parse_time(&cx.store_started_at)),
                 session_id: &cx.session_id,
+                forgotten_until: None,
                 seen_nonce: &seen,
                 registered: &registered,
                 kill_switch: cx.kill_switch,
