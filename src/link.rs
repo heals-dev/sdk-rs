@@ -40,7 +40,7 @@
 //! heartbeat). More than [`MAX_HEALER_MESSAGES_PER_MINUTE`] messages from
 //! the healer end the session, and the reconnect waits the longest backoff.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -232,10 +232,76 @@ pub(crate) struct Link {
     inbound: Mutex<Inbound>,
 }
 
+/// Buffered signals, oldest first, as encoded, so memory is bounded by
+/// their encoded size (decoded, compact data can take many times more).
+/// Past its bound the signal dropped is the oldest of the fingerprint with
+/// the most signals buffered (the oldest overall among equals): one noisy
+/// incident, say an error a remote client can trigger at will, can't push
+/// out the signals of other incidents.
+#[derive(Default)]
+struct Buffer {
+    signals: VecDeque<(String, Vec<u8>)>,
+    /// How many signals of each fingerprint are buffered.
+    counts: HashMap<String, usize>,
+}
+
+impl Buffer {
+    fn len(&self) -> usize {
+        self.signals.len()
+    }
+
+    /// The encoded size of the oldest signal.
+    fn front_len(&self) -> Option<usize> {
+        self.signals.front().map(|(_, s)| s.len())
+    }
+
+    fn push_back(&mut self, fingerprint: String, encoded: Vec<u8>) {
+        *self.counts.entry(fingerprint.clone()).or_default() += 1;
+        self.signals.push_back((fingerprint, encoded));
+    }
+
+    fn push_front(&mut self, fingerprint: String, encoded: Vec<u8>) {
+        *self.counts.entry(fingerprint.clone()).or_default() += 1;
+        self.signals.push_front((fingerprint, encoded));
+    }
+
+    fn pop_front(&mut self) -> Option<Vec<u8>> {
+        let (fingerprint, encoded) = self.signals.pop_front()?;
+        self.forget(&fingerprint);
+        Some(encoded)
+    }
+
+    fn forget(&mut self, fingerprint: &str) {
+        if let Some(n) = self.counts.get_mut(fingerprint) {
+            *n -= 1;
+            if *n == 0 {
+                self.counts.remove(fingerprint);
+            }
+        }
+    }
+
+    /// Drops signals until at most `max` are left (see [`Buffer`]); returns
+    /// how many it dropped.
+    fn trim(&mut self, max: usize) -> u64 {
+        let mut dropped = 0;
+        while self.signals.len() > max {
+            let most = self.counts.values().copied().max().unwrap_or(0);
+            let at = self
+                .signals
+                .iter()
+                .position(|(f, _)| self.counts.get(f) == Some(&most))
+                .unwrap_or(0);
+            if let Some((fingerprint, _)) = self.signals.remove(at) {
+                self.forget(&fingerprint);
+            }
+            dropped += 1;
+        }
+        dropped
+    }
+}
+
 struct State {
-    /// Signals as encoded, so memory is bounded by their encoded size
-    /// (decoded, compact data can take many times more).
-    buf: VecDeque<Vec<u8>>,
+    buf: Buffer,
     dropped: u64,
     status: &'static str,
     session: String,
@@ -445,7 +511,7 @@ impl Link {
             busy: AtomicU64::new(0),
             inbound: Mutex::new(Inbound::new()),
             st: Mutex::new(State {
-                buf: VecDeque::new(),
+                buf: Buffer::default(),
                 dropped: 0,
                 status: "disconnected",
                 session: String::new(),
@@ -464,7 +530,8 @@ impl Link {
         self.st.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Buffers a signal, dropping the oldest when the buffer is full. A signal
+    /// Buffers a signal; when the buffer is full, the oldest signal of the
+    /// fingerprint with the most buffered is dropped (see [`Buffer`]). A signal
     /// over [`MAX_SIGNAL_BYTES`] is dropped and counted here, not kept until
     /// the healer is reachable.
     pub(crate) fn enqueue(&self, s: pb::Signal) {
@@ -474,11 +541,8 @@ impl Link {
             st.dropped += 1;
             return;
         }
-        st.buf.push_back(encoded);
-        while st.buf.len() > self.cfg.max_buffer {
-            st.buf.pop_front();
-            st.dropped += 1;
-        }
+        st.buf.push_back(s.fingerprint, encoded);
+        st.dropped += st.buf.trim(self.cfg.max_buffer);
     }
 
     /// Counts a signal dropped as over [`MAX_SIGNAL_BYTES`] before it was
@@ -807,13 +871,11 @@ impl Link {
     fn put_back(&self, batch: pb::SignalBatch) {
         let mut st = self.lock();
         for s in batch.signals.into_iter().rev() {
-            st.buf.push_front(s.encode_to_vec());
+            let encoded = s.encode_to_vec();
+            st.buf.push_front(s.fingerprint, encoded);
         }
         st.dropped += batch.dropped;
-        while st.buf.len() > self.cfg.max_buffer {
-            st.buf.pop_front();
-            st.dropped += 1;
-        }
+        st.dropped += st.buf.trim(self.cfg.max_buffer);
     }
 
     /// Gives the batch an id and holds it until acknowledged, when the healer
@@ -1051,7 +1113,7 @@ fn take(st: &mut State, max_batch: usize) -> Vec<pb::Signal> {
     let mut batch = Vec::new();
     let mut size = BATCH_FRAMING;
     while batch.len() < max_batch {
-        let Some(n) = st.buf.front().map(Vec::len) else {
+        let Some(n) = st.buf.front_len() else {
             break;
         };
         let framed = 1 + prost::encoding::encoded_len_varint(n as u64) + n;
@@ -1138,6 +1200,36 @@ mod tests {
         }
     }
 
+    fn signal_of(fingerprint: &str) -> pb::Signal {
+        pb::Signal {
+            fingerprint: fingerprint.into(),
+            ..signal()
+        }
+    }
+
+    /// A full buffer drops from the incident with the most signals, so a
+    /// flood of one can't push out another; among equals, the oldest goes.
+    #[test]
+    fn a_flood_of_one_fingerprint_keeps_the_others() {
+        let l = link(10);
+        l.enqueue(signal_of("critical"));
+        for _ in 0..30 {
+            l.enqueue(signal_of("noisy"));
+        }
+        let st = l.lock();
+        assert_eq!((st.buf.len(), st.dropped), (10, 21));
+        assert_eq!(st.buf.counts.get("critical"), Some(&1));
+        drop(st);
+
+        let l = link(3);
+        for f in ["a", "b", "c", "d"] {
+            l.enqueue(signal_of(f));
+        }
+        let st = l.lock();
+        assert_eq!(st.buf.counts.get("a"), None, "the oldest goes first");
+        assert_eq!(st.buf.len(), 3);
+    }
+
     #[test]
     fn batches_are_bounded_in_bytes() {
         let big = |n: usize| pb::Signal {
@@ -1146,7 +1238,7 @@ mod tests {
             ..Default::default()
         };
         let mut st = State {
-            buf: VecDeque::new(),
+            buf: Buffer::default(),
             dropped: 0,
             status: "ready",
             session: String::new(),
@@ -1158,9 +1250,11 @@ mod tests {
             awaiting: None,
             held: Vec::new(),
         };
-        st.buf.push_back(big(MAX_SIGNAL_BYTES + 1).encode_to_vec());
+        st.buf
+            .push_back(String::new(), big(MAX_SIGNAL_BYTES + 1).encode_to_vec());
         for _ in 0..20 {
-            st.buf.push_back(big(60 << 10).encode_to_vec());
+            st.buf
+                .push_back(String::new(), big(60 << 10).encode_to_vec());
         }
         let first = take(&mut st, 500);
         assert_eq!(st.dropped, 1);
@@ -1547,7 +1641,7 @@ mod tests {
         };
         let size = compact.encoded_len();
         l.enqueue(compact.clone());
-        assert_eq!(l.lock().buf[0].len(), size);
+        assert_eq!(l.lock().buf.front_len(), Some(size));
         let (tx, mut rx) = mpsc::channel(8);
         l.flush(&tx, 10).await.unwrap();
         let Some(probe_message::Body::Signals(sent)) = rx.recv().await.unwrap().body else {
