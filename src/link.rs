@@ -78,6 +78,11 @@ pub const MAX_BATCH_BYTES: usize = 1 << 20;
 /// How many times a pending batch is sent (first send, resends after a
 /// reconnect, retries) before it is given up and reported as dropped.
 pub const MAX_BATCH_SENDS: u32 = 5;
+/// How many messages may wait for the stream to the healer. One: a message
+/// waiting there is decoded (a signal batch may expand many times over its
+/// encoded size), so a slow or stalled stream holds one batch decoded, not a
+/// backlog of them.
+const OUTBOUND: usize = 1;
 /// How long one message to the healer may wait to go out.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many heartbeat intervals may pass with nothing at all from the
@@ -465,7 +470,7 @@ impl Link {
             Ok(c) => c,
             Err(e) => return Down::Lost(e),
         };
-        let (tx, rx) = mpsc::channel::<pb::ProbeMessage>(64);
+        let (tx, rx) = mpsc::channel::<pb::ProbeMessage>(OUTBOUND);
         let nonce: [u8; 16] = rand::random();
         let hello = pb::Hello {
             probe_nonce: nonce.to_vec(),
@@ -641,8 +646,9 @@ impl Link {
             if let Some(gone) = gone {
                 self.gave_up(gone, "heals: no ack for batch; signals dropped");
             }
-            if let Err(e) = send(tx, msg(probe_message::Body::Signals(batch.clone()))).await {
-                if !kept {
+            if let Err(back) = send_back(tx, msg(probe_message::Body::Signals(batch))).await {
+                let (e, back) = *back;
+                if let (false, Some(probe_message::Body::Signals(batch))) = (kept, back.body) {
                     self.put_back(batch);
                 }
                 return Err(e);
@@ -724,10 +730,11 @@ impl Link {
     }
 
     /// After Welcome every pending batch goes again; a healer that no longer
-    /// acknowledges gets them once, without ids.
+    /// acknowledges gets them once, without ids. Each is decoded only as it
+    /// is sent (see [`Link::send_pending`]).
     async fn resend_pending(&self, tx: &Tx) -> Result<(), String> {
         let mut gone = Vec::new();
-        let batches: Vec<pb::SignalBatch> = {
+        let (ids, unacked): (Vec<u64>, Vec<Pending>) = {
             let mut st = self.lock();
             st.resend.clear();
             if st.acks {
@@ -736,46 +743,59 @@ impl Link {
                 // it didn't acknowledge, and the ones behind it may never
                 // have been read. Charging them all would give them up with
                 // it.
-                let ids: Vec<u64> = st.pending.keys().copied().collect();
-                let mut batches = Vec::new();
-                for (i, id) in ids.into_iter().enumerate() {
-                    let b = if i == 0 {
-                        attempt(&mut st, id, &mut gone)
-                    } else {
-                        st.pending.get(&id).map(Pending::batch)
-                    };
-                    batches.extend(b);
+                let mut ids: Vec<u64> = st.pending.keys().copied().collect();
+                if let Some(&oldest) = ids.first()
+                    && !charge(&mut st, oldest, &mut gone)
+                {
+                    ids.remove(0);
                 }
-                batches
+                (ids, Vec::new())
             } else {
-                std::mem::take(&mut st.pending)
-                    .into_values()
-                    .map(|p| pb::SignalBatch {
-                        batch_id: 0,
-                        ..p.batch()
-                    })
-                    .collect()
+                let unacked = std::mem::take(&mut st.pending).into_values().collect();
+                (Vec::new(), unacked)
             }
         };
         for g in gone {
             self.gave_up(g, "heals: batch never acknowledged; signals dropped");
         }
-        send_all(tx, batches).await
+        self.send_pending(tx, ids).await?;
+        for p in unacked {
+            let batch = pb::SignalBatch {
+                batch_id: 0,
+                ..p.batch()
+            };
+            send(tx, msg(probe_message::Body::Signals(batch))).await?;
+        }
+        Ok(())
     }
 
     async fn resend_retries(&self, tx: &Tx) -> Result<(), String> {
         let mut gone = Vec::new();
-        let batches: Vec<pb::SignalBatch> = {
+        let ids: Vec<u64> = {
             let mut st = self.lock();
             let ids = std::mem::take(&mut st.resend);
             ids.into_iter()
-                .filter_map(|id| attempt(&mut st, id, &mut gone))
+                .filter(|&id| charge(&mut st, id, &mut gone))
                 .collect()
         };
         for g in gone {
             self.gave_up(g, "heals: batch never acknowledged; signals dropped");
         }
-        send_all(tx, batches).await
+        self.send_pending(tx, ids).await
+    }
+
+    /// Sends the pending batches `ids`, in order, each decoded just before
+    /// it goes: decoded, compact data can take many times its encoded size,
+    /// so the backlog is never decoded at once. One acknowledged or given up
+    /// meanwhile is skipped.
+    async fn send_pending(&self, tx: &Tx, ids: Vec<u64>) -> Result<(), String> {
+        for id in ids {
+            let batch = self.lock().pending.get(&id).map(Pending::batch);
+            if let Some(b) = batch {
+                send(tx, msg(probe_message::Body::Signals(b))).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -786,16 +806,21 @@ struct Gone {
     sends: u32,
 }
 
-/// The pending batch `id`, to send once more, or `None` when it is gone or
-/// has been sent [`MAX_BATCH_SENDS`] times: then it is given up, its signals
-/// are reported as dropped, and it is added to `gone` for the log.
-fn attempt(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> Option<pb::SignalBatch> {
-    let p = st.pending.get_mut(&id)?;
+/// Charges the pending batch `id` one more send: true if it is to be sent,
+/// false when it is gone or has been sent [`MAX_BATCH_SENDS`] times: then it
+/// is given up, its signals are reported as dropped, and it is added to
+/// `gone` for the log.
+fn charge(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> bool {
+    let Some(p) = st.pending.get_mut(&id) else {
+        return false;
+    };
     if p.sends < MAX_BATCH_SENDS {
         p.sends += 1;
-        return Some(p.batch());
+        return true;
     }
-    let given = st.pending.remove(&id)?;
+    let Some(given) = st.pending.remove(&id) else {
+        return false;
+    };
     st.resend.remove(&id);
     st.dropped += given.signals as u64 + given.dropped;
     gone.push(Gone {
@@ -803,14 +828,7 @@ fn attempt(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> Option<pb::SignalBa
         signals: given.signals,
         sends: given.sends,
     });
-    None
-}
-
-async fn send_all(tx: &Tx, batches: Vec<pb::SignalBatch>) -> Result<(), String> {
-    for b in batches {
-        send(tx, msg(probe_message::Body::Signals(b))).await?;
-    }
-    Ok(())
+    false
 }
 
 /// Sends one message to the healer; one that can't go out within
@@ -820,11 +838,25 @@ async fn send(tx: &Tx, m: pb::ProbeMessage) -> Result<(), String> {
 }
 
 async fn send_within(tx: &Tx, m: pb::ProbeMessage, wait: Duration) -> Result<(), String> {
+    send_back_within(tx, m, wait).await.map_err(|back| back.0)
+}
+
+/// Why a message couldn't go out, and the message.
+type Back = Box<(String, pb::ProbeMessage)>;
+
+/// [`send`], handing the message back when it can't go out.
+async fn send_back(tx: &Tx, m: pb::ProbeMessage) -> Result<(), Back> {
+    send_back_within(tx, m, SEND_TIMEOUT).await
+}
+
+async fn send_back_within(tx: &Tx, m: pb::ProbeMessage, wait: Duration) -> Result<(), Back> {
     use mpsc::error::SendTimeoutError;
     match tx.send_timeout(m, wait).await {
         Ok(()) => Ok(()),
-        Err(SendTimeoutError::Closed(_)) => Err("stream closed".into()),
-        Err(SendTimeoutError::Timeout(_)) => Err(format!("send stalled for {wait:?}")),
+        Err(SendTimeoutError::Closed(m)) => Err(Box::new(("stream closed".into(), m))),
+        Err(SendTimeoutError::Timeout(m)) => {
+            Err(Box::new((format!("send stalled for {wait:?}"), m)))
+        }
     }
 }
 
@@ -1248,6 +1280,52 @@ mod tests {
             batch_id: u64::MAX,
         }));
         assert!(m.encoded_len() <= MAX_BATCH_BYTES, "{}", m.encoded_len());
+    }
+
+    /// A resend decodes each pending batch only as it goes: while the stream
+    /// is stalled, the batches behind the one waiting are still held encoded
+    /// (one acknowledged meanwhile is not sent).
+    #[tokio::test]
+    async fn a_resend_decodes_one_batch_at_a_time() {
+        let l = link(100);
+        l.lock().acks = true;
+        for _ in 0..3 {
+            l.enqueue(signal());
+        }
+        let (tx, _sent) = mpsc::channel(8);
+        l.flush(&tx, 1).await.unwrap();
+        assert_eq!(l.status().pending, 3);
+        // The stream is stalled: its one slot is taken.
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(msg(probe_message::Body::Heartbeat(Default::default())))
+            .unwrap();
+        let sender = l.clone();
+        let resend = async move { sender.resend_pending(&tx).await };
+        tokio::pin!(resend);
+        // Polled once: it waits to send batch 1.
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut resend)
+                .await
+                .is_err()
+        );
+        for id in [2, 3] {
+            l.ack(&pb::BatchAck {
+                batch_id: id,
+                ..Default::default()
+            });
+        }
+        let reader = async {
+            let mut ids = Vec::new();
+            while let Some(m) = rx.recv().await {
+                if let Some(probe_message::Body::Signals(b)) = m.body {
+                    ids.push(b.batch_id);
+                }
+            }
+            ids
+        };
+        let (sent, ids) = tokio::join!(resend, reader);
+        sent.unwrap();
+        assert_eq!(ids, vec![1]);
     }
 
     #[test]
