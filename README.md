@@ -174,7 +174,8 @@ again at every handshake, and every connection is a full handshake (TLS
 sessions are never resumed), so replacing it takes effect at the next
 connection. A link session lasts at most an hour (`MAX_SESSION_AGE`, less
 up to 10 % at random; `max_session_age` shortens it): then the probe ends
-it, once no step of it is in flight, and reconnects at once with a full
+it once no step of it is in flight, or at the latest 10 % of the age later
+whatever is in flight (`session_grace`), and reconnects at once with a full
 handshake, so a healer certificate revoked or expired while a session is
 open stops being trusted within the hour, however long the peer keeps the
 session up. A CRL that can't be read, is from another CA, or is past its

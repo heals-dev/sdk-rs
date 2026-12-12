@@ -1026,6 +1026,7 @@ async fn a_session_past_its_age_waits_for_its_steps() {
     cfg.healer_keys = vec![key.file.path().to_path_buf()];
     cfg.remedy_timeout = Duration::from_secs(5);
     cfg.max_session_age = Duration::from_millis(300);
+    cfg.session_grace = Duration::from_secs(30);
     let probe = Probe::new(cfg).unwrap();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let g = gate.clone();
@@ -1058,5 +1059,29 @@ async fn a_session_past_its_age_waits_for_its_steps() {
     assert_eq!(r.outcome, Outcome::Applied as i32, "{r:?}");
     hello_within(&mut h, 8).await;
     assert_ne!(probe.status().session, session);
+    h.stop().await;
+}
+
+/// A step that never finishes doesn't hold a session past its age for
+/// longer than the grace: then it ends whatever is in flight.
+#[tokio::test]
+async fn a_hung_step_holds_a_session_past_its_age_only_for_the_grace() {
+    let mut h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_secs(60);
+    cfg.max_session_age = Duration::from_millis(300);
+    cfg.session_grace = Duration::from_millis(300);
+    let probe = Probe::new(cfg).unwrap();
+    remedies(&probe, Arc::new(AtomicI64::new(0)));
+    probe.start();
+    hello_within(&mut h, 8).await;
+    ready(&probe).await;
+    h.send(healer_message::Body::Treatment(pb::TreatmentRequest {
+        envelope: Some(Step::apply("hang").sign(&key.sk)),
+    }))
+    .await;
+    hello_within(&mut h, 8).await;
     h.stop().await;
 }

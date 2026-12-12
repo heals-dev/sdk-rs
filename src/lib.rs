@@ -68,6 +68,10 @@ pub struct Config {
     /// How long a session may last; a shorter one ends sooner (at most
     /// [`MAX_SESSION_AGE`], which 0 also means). See [`MAX_SESSION_AGE`].
     pub max_session_age: Duration,
+    /// How long past its age a session may still wait for its steps in
+    /// flight before it ends anyway (at most, and 0 means,
+    /// [`MAX_SESSION_AGE`] / 10).
+    pub session_grace: Duration,
 }
 
 impl Config {
@@ -88,6 +92,7 @@ impl Config {
             min_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(30),
             max_session_age: MAX_SESSION_AGE,
+            session_grace: MAX_SESSION_AGE / 10,
         }
     }
 }
@@ -187,6 +192,10 @@ impl Probe {
                 max_session_age: match self.cfg.max_session_age {
                     Duration::ZERO => MAX_SESSION_AGE,
                     age => age.min(MAX_SESSION_AGE),
+                },
+                session_grace: match self.cfg.session_grace {
+                    Duration::ZERO => MAX_SESSION_AGE / 10,
+                    grace => grace.min(MAX_SESSION_AGE / 10),
                 },
                 max_pending: self.cfg.max_pending.max(1),
                 tls: self.cfg.tls.clone(),

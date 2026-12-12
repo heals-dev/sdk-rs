@@ -100,7 +100,9 @@ pub const IDLE_HEARTBEATS: u32 = 3;
 /// trusted for as long as the peer keeps it up. Past this age (less up to a
 /// tenth, at random, so probes don't reconnect together) the probe ends the
 /// session as soon as no step of it is in flight and every result it sent
-/// is confirmed, and reconnects at once with a full handshake.
+/// is confirmed, and at the latest a tenth of this age later whatever is in
+/// flight (so a peer can't hold it open by keeping steps running), and
+/// reconnects at once with a full handshake.
 pub const MAX_SESSION_AGE: Duration = Duration::from_secs(3600);
 
 /// The longest heartbeat interval the probe takes from a Welcome. The
@@ -212,6 +214,7 @@ pub(crate) struct LinkConfig {
     pub min_backoff: Duration,
     pub max_backoff: Duration,
     pub max_session_age: Duration,
+    pub session_grace: Duration,
     pub max_pending: usize,
     pub tls: Option<Tls>,
     pub remedies: Vec<pb::RemedyDescriptor>,
@@ -773,6 +776,10 @@ impl Link {
         let aged = tokio::time::sleep(age.saturating_sub(Duration::from_millis(jitter)));
         tokio::pin!(aged);
         let mut old = false;
+        // Set once the session is past its age: then it ends at the latest
+        // when this fires, whatever is in flight.
+        let hard = tokio::time::sleep(Duration::MAX / 2);
+        tokio::pin!(hard);
 
         loop {
             // Past its age, the session ends once nothing of it is in
@@ -854,7 +861,14 @@ impl Link {
                         return Down::Lost(e);
                     }
                 }
-                () = &mut aged, if !old => old = true,
+                () = &mut aged, if !old => {
+                    old = true;
+                    hard.as_mut().reset(tokio::time::Instant::now() + self.cfg.session_grace);
+                }
+                () = &mut hard, if old => {
+                    tracing::warn!(patient = %self.cfg.patient, "heals: session past its age with steps still in flight; ending it");
+                    return Down::Aged;
+                }
             }
         }
     }
@@ -1369,6 +1383,7 @@ mod tests {
                 min_backoff: Duration::from_millis(500),
                 max_backoff: Duration::from_secs(30),
                 max_session_age: MAX_SESSION_AGE,
+                session_grace: MAX_SESSION_AGE / 10,
                 max_pending: 64,
                 tls: None,
                 remedies: Vec::new(),
