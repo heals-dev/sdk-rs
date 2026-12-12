@@ -293,7 +293,7 @@ impl Executor {
                 "heals: undelivered step can't be rolled back here");
             return;
         };
-        match guarded(self.timeout, rb(kept.undo)).await {
+        match guarded(self.timeout, move || rb(kept.undo)).await {
             Ok(()) => {
                 tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
                 patient = %self.patient, "heals: undelivered step rolled back here")
@@ -319,7 +319,10 @@ impl Executor {
                 // Used up as the rollback starts, whatever its outcome: one
                 // that fails or overruns can't run a second time.
                 Some(rb) => match st.undo.remove(&s.undo_ref) {
-                    Some(kept) => guarded(self.timeout, rb(kept.undo)).await,
+                    Some(kept) => {
+                        let rb = rb.clone();
+                        guarded(self.timeout, move || rb(kept.undo)).await
+                    }
                     None => Err("unknown undo_ref".to_string()),
                 },
                 None => Err("forward_only".to_string()),
@@ -329,8 +332,8 @@ impl Executor {
                 Err(e) => fail(&mut res, e),
             }
         } else {
-            let apply = remedy.apply.as_ref().expect("checked at registration");
-            match guarded(self.timeout, apply(params)).await {
+            let apply = remedy.apply.clone().expect("checked at registration");
+            match guarded(self.timeout, move || apply(params)).await {
                 Ok(undo) => {
                     let r = crate::new_id();
                     st.keep(r.clone(), s.remedy.clone(), undo, SystemTime::now());
@@ -346,12 +349,14 @@ impl Executor {
 }
 
 /// Runs a remedy in its own task with a deadline: a panic or an overrun is a
-/// failure, never a crash of the service.
+/// failure, never a crash of the service. The remedy's closure is called in
+/// that task too, so code before its first await (a panic, or blocking) is
+/// covered as well.
 async fn guarded<T: Send + 'static>(
     timeout: Duration,
-    fut: crate::remedy::BoxFuture<Result<T, crate::remedy::BoxError>>,
+    call: impl FnOnce() -> crate::remedy::BoxFuture<Result<T, crate::remedy::BoxError>> + Send + 'static,
 ) -> Result<T, String> {
-    let mut task = tokio::spawn(fut);
+    let mut task = tokio::spawn(async move { call().await });
     match tokio::time::timeout(timeout, &mut task).await {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(shown(&*e)),
@@ -536,6 +541,36 @@ mod tests {
             SystemTime::now() + Duration::from_secs(61),
         );
         assert!(exec.state.lock().await.bad_signatures.is_empty());
+    }
+
+    /// A remedy whose closure panics before its async block (in its
+    /// synchronous part) fails like one that panics inside it.
+    #[tokio::test]
+    async fn a_panic_in_the_synchronous_part_of_a_remedy_fails_the_step() {
+        let early = Remedy::new("early", "d").apply(|p: Params| {
+            if p.is_empty() {
+                panic!("before the async block");
+            }
+            async { Ok(undo(())) }
+        });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("early".to_string(), early)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let step = TreatmentStep {
+            remedy: "early".into(),
+            ..apply()
+        };
+        let res = exec
+            .run(&mut State::default(), &step, Params::default())
+            .await;
+        assert_eq!(res.outcome, Outcome::Failed as i32);
+        assert!(res.detail.contains("panicked"), "{}", res.detail);
     }
 
     /// An error whose Display panics.
