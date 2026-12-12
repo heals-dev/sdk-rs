@@ -9,7 +9,9 @@
 //! as dropped. They live in memory. A pending batch is sent at most
 //! [`MAX_BATCH_SENDS`] times: one the healer never acknowledges (say it can't
 //! store it) is then given up and reported as dropped, so it can't hold the
-//! link in a loop of resends.
+//! link in a loop of resends. A reconnect charges only the oldest pending
+//! batch, so the batches behind one the healer can't take aren't given up
+//! with it.
 //!
 //! Treatment results go out first: the loop prefers them to anything else,
 //! and one flush sends only the signals buffered when it started, so a flood
@@ -715,10 +717,22 @@ impl Link {
             let mut st = self.lock();
             st.resend.clear();
             if st.acks {
+                // Only the oldest is charged a send: the healer reads in
+                // order, so a batch that ends the stream is the oldest one
+                // it didn't acknowledge, and the ones behind it may never
+                // have been read. Charging them all would give them up with
+                // it.
                 let ids: Vec<u64> = st.pending.keys().copied().collect();
-                ids.into_iter()
-                    .filter_map(|id| attempt(&mut st, id, &mut gone))
-                    .collect()
+                let mut batches = Vec::new();
+                for (i, id) in ids.into_iter().enumerate() {
+                    let b = if i == 0 {
+                        attempt(&mut st, id, &mut gone)
+                    } else {
+                        st.pending.get(&id).map(|p| p.batch.clone())
+                    };
+                    batches.extend(b);
+                }
+                batches
             } else {
                 std::mem::take(&mut st.pending)
                     .into_values()
@@ -1136,6 +1150,27 @@ mod tests {
         });
         done.recv_timeout(Duration::from_secs(10))
             .expect("the link deadlocked logging under its lock");
+    }
+
+    /// After a reconnect only the oldest pending batch is charged a send:
+    /// the ones behind a batch the healer can't take are not given up with
+    /// it.
+    #[tokio::test]
+    async fn a_reconnect_charges_only_the_oldest_pending_batch() {
+        let l = link(100);
+        l.lock().acks = true;
+        l.enqueue(signal());
+        l.enqueue(signal());
+        let (tx, mut rx) = mpsc::channel(64);
+        l.flush(&tx, 1).await.unwrap();
+        assert_eq!(l.status().pending, 2);
+        for _ in 0..MAX_BATCH_SENDS {
+            l.resend_pending(&tx).await.unwrap();
+            while rx.try_recv().is_ok() {}
+        }
+        let st = l.status();
+        assert_eq!((st.pending, st.dropped), (1, 1), "{st:?}");
+        assert!(l.lock().pending.contains_key(&2));
     }
 
     #[test]

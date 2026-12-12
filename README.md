@@ -53,7 +53,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   counted when it is reported, never buffered. A batch is sent at most 5
   times (`MAX_BATCH_SENDS`: the first send, resends after a reconnect,
   retries); one the healer never acknowledges is then given up and counted
-  as dropped, so it can't keep the link in a loop. Treatment results go out
+  as dropped, so it can't keep the link in a loop. A reconnect charges a send
+  only to the oldest pending batch (the one the healer stopped at), so the
+  batches behind it are not given up with it. Treatment results go out
   before anything else, and one flush sends only the signals buffered when
   it started, so a flood of signals can't hold back results or heartbeats.
 - **Signal text is made safe to store.** NUL becomes U+FFFD in every string
