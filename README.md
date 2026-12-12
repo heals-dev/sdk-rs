@@ -49,7 +49,10 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   reconnect at most once per `max_backoff`. So does a healer that sends nothing at
   all for 3 heartbeat intervals (`IDLE_HEARTBEATS`; it answers every
   heartbeat; the interval its Welcome sets is taken as at most 60 s,
-  `MAX_HEARTBEAT`), so a peer that went silent can't keep the link "ready". Text from the healer is logged escaped
+  `MAX_HEARTBEAT`), so a peer that went silent can't keep the link "ready".
+  A session's connection is dropped (its sockets shut down), not closed,
+  when it ends, so nothing waits in memory for a healer that stopped
+  reading. Text from the healer is logged escaped
   and cut to 200 characters.
 - **Reconnect backoff.** After a lost session the probe waits
   `min_backoff` (0.5 s), doubling up to `max_backoff` (30 s), plus up to a

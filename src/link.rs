@@ -540,6 +540,40 @@ impl Drop for Unconfirmed {
     }
 }
 
+/// The sockets of one session's channel, kept so the session can drop its
+/// connection when it ends ([`Cut`]). Without that the HTTP/2 connection
+/// task closes it gracefully, flushing its GOAWAY with no deadline, so a
+/// healer that stopped reading would keep the task, its socket and what it
+/// still holds in memory, one more each session.
+#[derive(Clone, Default)]
+struct Sockets(Arc<Mutex<Vec<std::net::TcpStream>>>);
+
+impl Sockets {
+    /// Dials `addr` (TCP, no delay), keeping a handle to the socket.
+    async fn connect(&self, addr: &str) -> std::io::Result<TcpStream> {
+        let tcp = TcpStream::connect(addr).await?;
+        tcp.set_nodelay(true)?;
+        let std = tcp.into_std()?;
+        let kept = std.try_clone()?;
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(kept);
+        TcpStream::from_std(std)
+    }
+}
+
+/// Shuts down every socket of its [`Sockets`] when dropped: a write still
+/// waiting on one (a GOAWAY to a healer that stopped reading) then fails,
+/// and the connection task ends and closes it.
+struct Cut(Sockets);
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        let mut sockets = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        for s in sockets.drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 enum Down {
     Refused,
     /// The session reached its age ([`MAX_SESSION_AGE`]).
@@ -668,7 +702,9 @@ impl Link {
         }
     }
 
-    async fn channel(&self) -> Result<Channel, String> {
+    /// A channel whose sockets are dialled through `sockets` (see
+    /// [`Sockets`]).
+    async fn channel(&self, sockets: &Sockets) -> Result<Channel, String> {
         let Some(tls) = &self.cfg.tls else {
             // A name is resolved here, once, and the link dials the loopback
             // address it gave, never the name again.
@@ -677,10 +713,27 @@ impl Link {
                 tokio::task::spawn_blocking(move || plaintext_target(&addr, system_resolve))
                     .await
                     .map_err(|e| e.to_string())??;
-            let ep = Endpoint::from_shared(format!("http://{target}"))
-                .map_err(|e| e.to_string())?
-                .connect_timeout(CONNECT_TIMEOUT);
-            return ep.connect().await.map_err(|e| e.to_string());
+            let ep =
+                Endpoint::from_shared(format!("http://{target}")).map_err(|e| e.to_string())?;
+            let sockets = sockets.clone();
+            let connector = tower::service_fn(move |_: http::Uri| {
+                let (sockets, target) = (sockets.clone(), target.clone());
+                async move {
+                    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, sockets.connect(&target))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "connect took too long",
+                            )
+                        })??;
+                    Ok::<_, std::io::Error>(TokioIo::new(tcp))
+                }
+            });
+            return ep
+                .connect_with_connector(connector)
+                .await
+                .map_err(|e| format!("{e:?}"));
         };
         // The connector below does TLS with the heals profile. tonic is given
         // an http:// endpoint so it never applies its own TLS handling (which
@@ -698,13 +751,15 @@ impl Link {
             .server_name
             .clone()
             .unwrap_or_else(|| host_of(&self.cfg.addr));
+        let sockets = sockets.clone();
         let connector = tower::service_fn(move |_: http::Uri| {
             let (config, addr, host) = (config.clone(), addr.clone(), host.clone());
+            let sockets = sockets.clone();
             async move {
                 let name = ServerName::try_from(host)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 let connect = async {
-                    let tcp = TcpStream::connect(&addr).await?;
+                    let tcp = sockets.connect(&addr).await?;
                     tokio_rustls::TlsConnector::from(config)
                         .connect(name, tcp)
                         .await
@@ -728,7 +783,11 @@ impl Link {
     /// One session; `ready` is set to when its Welcome came.
     async fn session(self: &Arc<Self>, ready: &mut Option<tokio::time::Instant>) -> Down {
         self.set_status("connecting", "");
-        let channel = match self.channel().await {
+        // Declared first, so dropped last: however the session ends, its
+        // sockets are shut down (see Sockets).
+        let sockets = Sockets::default();
+        let _cut = Cut(sockets.clone());
+        let channel = match self.channel(&sockets).await {
             Ok(c) => c,
             Err(e) => return Down::Lost(e),
         };
@@ -1711,6 +1770,35 @@ mod tests {
         let undone = tokio::time::timeout(Duration::from_secs(5), rolled.recv()).await;
         assert_eq!(undone.unwrap(), Some(0), "the result being sent was lost");
         assert!(unconfirmed.results.is_empty());
+    }
+
+    /// A session's end shuts its sockets down: a write that waits on a
+    /// peer that stopped reading (the connection task's GOAWAY) fails then,
+    /// instead of keeping the task and the socket.
+    #[tokio::test]
+    async fn the_end_of_a_session_drops_its_sockets() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let sockets = Sockets::default();
+        let cut = Cut(sockets.clone());
+        let mut client = sockets.connect(&addr).await.unwrap();
+        // The peer never reads: fill the buffers until a write waits.
+        let (_peer, _) = listener.accept().await.unwrap();
+        let chunk = vec![0u8; 64 << 10];
+        while tokio::time::timeout(Duration::from_millis(200), client.write(&chunk))
+            .await
+            .is_ok()
+        {}
+        let waiting = tokio::spawn(async move { client.write_all(&chunk).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        drop(cut);
+        let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(
+            ended.expect("the write still waits").unwrap().is_err(),
+            "the write went through"
+        );
     }
 
     /// A sent result is forgotten once the healer has answered a heartbeat
