@@ -717,8 +717,8 @@ fn prune(st: &mut State, mono: Duration) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use prost::Message;
     use crate::remedy::undo;
+    use prost::Message;
 
     fn executor() -> Executor {
         let bump = Remedy::new("bump", "d")

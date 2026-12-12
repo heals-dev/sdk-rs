@@ -65,9 +65,9 @@ impl Signal {
         self
     }
 
-    /// The signal as sent, or `None` when its data surely encodes to more
-    /// than [`crate::MAX_SIGNAL_BYTES`]: it would be dropped, so it isn't
-    /// converted at all.
+    /// The signal as sent, or `None` when it surely encodes to more than
+    /// [`crate::MAX_SIGNAL_BYTES`] (its kind, source, subject and data): it
+    /// would be dropped, so it isn't copied or converted at all.
     pub(crate) fn wire(&self, patient: &str) -> Result<Option<pb::Signal>, Error> {
         if self.kind.is_empty() || self.source.is_empty() {
             return Err(Error::Signal("a signal needs a kind and a source".into()));
@@ -77,7 +77,14 @@ impl Signal {
                 "data nests deeper than {MAX_DATA_DEPTH} levels"
             )));
         }
-        if json::larger_than(&self.data, crate::MAX_SIGNAL_BYTES) {
+        // Kind, source and subject are sent too: their length is charged
+        // before they are copied, so a signal surely too large costs no copy
+        // of any of them.
+        let text = self.kind.len() + self.source.len() + self.subject.len();
+        let Some(left) = crate::MAX_SIGNAL_BYTES.checked_sub(text) else {
+            return Ok(None);
+        };
+        if json::larger_than(&self.data, left) {
             return Ok(None);
         }
         let severity = match self.severity {
@@ -172,6 +179,22 @@ mod tests {
         }
         let fine = UNIX_EPOCH + year * 30;
         assert_eq!(sent(fine), (year * 30).as_secs() as i64);
+    }
+
+    /// A kind, source or subject that alone passes the limit drops the
+    /// signal before anything is copied or converted.
+    #[test]
+    fn text_fields_count_towards_the_signal_size() {
+        let long = "x".repeat(crate::MAX_SIGNAL_BYTES);
+        assert!(Signal::new("k", "s").wire("p").unwrap().is_some());
+        for s in [
+            Signal::new(long.clone(), "s"),
+            Signal::new("k", long.clone()),
+            Signal::new("k", "s").subject(long.clone()),
+            Signal::new("k", "x".repeat(crate::MAX_SIGNAL_BYTES - 10)).data("d", "y".repeat(20)),
+        ] {
+            assert!(s.wire("p").unwrap().is_none());
+        }
     }
 
     #[test]
