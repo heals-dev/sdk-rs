@@ -424,7 +424,15 @@ impl Executor {
         }
         kept.sort_by_key(|k| std::cmp::Reverse(k.0));
         let batch: Vec<u64> = kept.iter().map(|k| k.0).collect();
+        // Set once a step of the batch was not rolled back: its effect
+        // stays, so no older one is rolled back under it.
+        let mut stays = false;
         for (seq, res) in kept {
+            if stays {
+                tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                    "heals: undelivered step not rolled back: a newer one stays applied");
+                continue;
+            }
             // An apply kept after this one, and not handed on with it (a step
             // of a later session that got the lock first, say), ran on the
             // state this one left: undoing this one now would overwrite its
@@ -434,6 +442,7 @@ impl Executor {
             if st.seq - seq > newer_in_batch {
                 tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
                     "heals: undelivered step not rolled back: a newer step has applied since");
+                stays = true;
                 continue;
             }
             // So did an apply that started after this one was kept and
@@ -441,6 +450,7 @@ impl Executor {
             if st.late.values().any(|o| o.started >= seq) {
                 tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
                     "heals: undelivered step not rolled back: a newer step that overran may still complete");
+                stays = true;
                 continue;
             }
             // Read after the lock wait: a running step may have held it for
@@ -448,6 +458,7 @@ impl Executor {
             if self.kill.load(Ordering::SeqCst) {
                 tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
                     "heals: undelivered step not rolled back: the kill switch is on");
+                stays = true;
                 continue;
             }
             let rollback = st
@@ -458,6 +469,7 @@ impl Executor {
             let (Some(rb), Some(k)) = (rollback, st.undo.remove(&res.undo_ref)) else {
                 tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
                     "heals: undelivered step can't be rolled back here");
+                stays = true;
                 continue;
             };
             match guarded(self.timeout, move || rb(k.undo)).await {
@@ -467,7 +479,8 @@ impl Executor {
                 }
                 Err(e) => {
                     tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
-                    error = %crate::logged(&e), patient = %self.patient, "heals: undelivered step: rollback failed")
+                    error = %crate::logged(&e), patient = %self.patient, "heals: undelivered step: rollback failed");
+                    stays = true;
                 }
             }
         }
@@ -1136,6 +1149,19 @@ pub(crate) mod tests {
         }
         // A was rolled back as it landed, to the state X left.
         assert_eq!(state.load(Ordering::SeqCst), 1);
+    }
+
+    /// Once a newer step handed on with it can't be rolled back (forward
+    /// only here), an older one is not rolled back under its effect.
+    #[tokio::test]
+    async fn an_undelivered_step_is_not_rolled_back_under_one_that_stays() {
+        let (exec, state) = setter_and_late(Arc::new(tokio::sync::Semaphore::new(0)));
+        let x = set(&exec, 1).await;
+        let b = run_remedy(&exec, "force").await;
+        assert_eq!(b.outcome, Outcome::Applied as i32);
+        exec.undelivered_all(vec![x.clone(), b]).await;
+        assert_eq!(state.load(Ordering::SeqCst), 2, "B's effect was undone");
+        assert!(exec.state.lock().await.undo.contains_key(&x.undo_ref));
     }
 
     /// A step of a later session that applies before an undelivered one is

@@ -142,7 +142,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   step's effect, so it is logged and left for the healer. That holds for a
   step whose remedy overran its deadline and completes later too: it counts
   from when it started, not from when it completed, and while it may still
-  complete no older step is rolled back here under it. A result that was sent but that
+  complete no older step is rolled back here under it. Nor is one older
+  than a step of the same session that couldn't be rolled back
+  (forward-only, or its rollback failed): that step's effect stays. A result that was sent but that
   the healer had not yet confirmed reading when the session ended (the
   protocol has no acknowledgement for results; the healer's answer to a
   heartbeat sent after it counts as one) is logged as possibly undelivered,
