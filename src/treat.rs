@@ -11,9 +11,11 @@
 //! a forgotten ref is refused (`invalid_params`, as for any unknown undo_ref).
 //!
 //! Refusals are logged sampled: the first, then every 100th, with the
-//! running count. After [`MAX_BAD_SIGNATURES`] bad signatures within a
-//! minute, every step is refused `rate_limited` without checking its
-//! signature, until the minute has passed.
+//! running count. After [`MAX_BAD_SIGNATURES`] steps within a minute with a
+//! bad signature, or refused after it as `patient_mismatch`, `expired` or
+//! `replay` (a replayed signed step costs a verification too), every step is
+//! refused `rate_limited` without checking its signature, until the minute
+//! has passed.
 //!
 //! A step whose result can't reach the healer (its session ended while it
 //! ran) is logged with its outcome and undo_ref, and an applied one is
@@ -36,8 +38,9 @@ pub const MAX_UNDO: usize = 1000;
 /// How long an undo value is kept. The healer rolls back within its settle
 /// window, minutes after the apply.
 pub const UNDO_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Bad signatures in a minute past which steps are refused (`rate_limited`)
-/// without checking their signature.
+/// Bad signatures (or patient_mismatch, expired and replay refusals) in a
+/// minute past which steps are refused (`rate_limited`) without checking
+/// their signature.
 pub const MAX_BAD_SIGNATURES: usize = 10;
 
 pub(crate) struct Executor {
@@ -60,7 +63,8 @@ pub(crate) struct Executor {
 struct State {
     nonces: HashMap<String, SystemTime>,
     recent: Vec<SystemTime>,
-    /// When steps were refused for a bad signature, in the last minute.
+    /// When steps were refused for a bad signature, another patient, expiry
+    /// or replay, in the last minute.
     bad_signatures: Vec<SystemTime>,
     /// Bounded by count ([`MAX_UNDO`]) and age ([`UNDO_TTL`]).
     undo: HashMap<String, Kept>,
@@ -211,7 +215,16 @@ impl Executor {
         let step = match admitted {
             Ok(step) => step,
             Err(refusal) => {
-                if refusal.reason == Reason::BadSignature {
+                // A replayed signed step (expired, a replay, another
+                // patient's) costs a full verification too: it counts like a
+                // bad signature, or replaying one would bypass the gate.
+                if matches!(
+                    refusal.reason,
+                    Reason::BadSignature
+                        | Reason::PatientMismatch
+                        | Reason::Expired
+                        | Reason::Replay
+                ) {
                     guard.bad_signatures.push(now);
                 }
                 self.refused(refusal.reason, "");

@@ -772,3 +772,24 @@ async fn a_validate_that_hangs_or_panics_refuses_only_that_step() {
     assert_eq!(fine.outcome, Outcome::Applied as i32);
     h.stop().await;
 }
+
+/// A replayed signed step is verified, then refused: past
+/// MAX_BAD_SIGNATURES of those in a minute, steps are refused unverified, as
+/// for bad signatures, so replaying one captured step can't keep the
+/// service verifying.
+#[tokio::test]
+async fn replays_count_towards_the_unverified_refusal_gate() {
+    let (mut h, _probe, key, _count) = treated_probe(|_| {}).await;
+    let env = Step::apply("flush_cache").sign(&key.sk);
+    assert_eq!(
+        treat(&mut h, env.clone()).await.outcome,
+        Outcome::Applied as i32
+    );
+    for _ in 0..heals::MAX_BAD_SIGNATURES {
+        let r = treat(&mut h, env.clone()).await;
+        assert_eq!(r.reject_reason, RejectReason::Replay as i32, "{r:?}");
+    }
+    let r = treat(&mut h, env).await;
+    assert_eq!(r.reject_reason, RejectReason::RateLimited as i32, "{r:?}");
+    h.stop().await;
+}

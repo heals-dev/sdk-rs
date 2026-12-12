@@ -81,10 +81,11 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   Steps run one at a time; at most 4 (`MAX_TREATMENTS`) are in flight, and a
   step past that is refused (`rate_limited`) without running. A remedy error
   whose text can't be rendered is still a failure. Refusals are logged
-  sampled (the first, then every 100th, with the count). After 10 bad
-  signatures in a minute (`MAX_BAD_SIGNATURES`) every step is refused
-  (`rate_limited`) without checking its signature, until the minute has
-  passed.
+  sampled (the first, then every 100th, with the count). After 10 steps in
+  a minute (`MAX_BAD_SIGNATURES`) with a bad signature, or refused after
+  verifying it as for another patient, expired or replayed, every step is
+  refused (`rate_limited`) without checking its signature, until the minute
+  has passed: replaying one captured step can't keep the service verifying.
 - **A result that can't be delivered is not lost silently.** The healer
   takes a result only on the session the step was issued for, so when that
   session ends while a step runs, its result can't be sent on a later one:
