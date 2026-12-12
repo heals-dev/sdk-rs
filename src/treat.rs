@@ -641,9 +641,13 @@ async fn validated(
     }
 }
 
+/// Marks a result FAILED with `detail` cut to 200 characters. The text may
+/// quote what a user of the service sent (a remedy's error), so every NUL
+/// becomes U+FFFD first, as in signals: a store can refuse NUL, and the
+/// healer must be able to keep the result of a step that ran.
 fn fail(res: &mut TreatmentResult, detail: String) {
     res.outcome = Outcome::Failed as i32;
-    res.detail = detail.chars().take(200).collect();
+    res.detail = crate::json::no_nul(&detail).chars().take(200).collect();
 }
 
 /// The treatment id and step index of an unverified step, to label its
@@ -1254,6 +1258,31 @@ pub(crate) mod tests {
             .await;
         assert_eq!(res.outcome, Outcome::Failed as i32);
         assert!(res.detail.contains("can't be displayed"), "{}", res.detail);
+    }
+
+    /// A remedy error's NUL (it may quote what a user sent) never reaches
+    /// the result's detail: a store can refuse NUL.
+    #[tokio::test]
+    async fn a_remedy_errors_nul_is_replaced_in_the_detail() {
+        let nul = Remedy::new("nul", "d").apply(|_p| async { Err("bad input: a\0b".into()) });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("nul".to_string(), nul)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let step = TreatmentStep {
+            remedy: "nul".into(),
+            ..apply()
+        };
+        let res = exec
+            .run(&mut State::default(), &step, Params::default())
+            .await;
+        assert_eq!(res.outcome, Outcome::Failed as i32);
+        assert_eq!(res.detail, "bad input: a\u{FFFD}b");
     }
 
     /// An applied step whose result never reached the healer is rolled back
