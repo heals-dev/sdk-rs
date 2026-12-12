@@ -43,7 +43,9 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   from its id and index alone, its params never decoded. A message to the healer that
   can't go out within 10 s (a stalled stream) counts as a lost connection:
   the probe reconnects with backoff, which starts over after a session that
-  got as far as the healer's Welcome. So does a healer that sends nothing at
+  stayed up for at least the longest backoff (`max_backoff`) after the
+  healer's Welcome: a healer that keeps ending sessions sooner gets a
+  reconnect at most once per `max_backoff`. So does a healer that sends nothing at
   all for 3 heartbeat intervals (`IDLE_HEARTBEATS`; it answers every
   heartbeat), so a peer that went silent can't keep the link "ready". Text from the healer is logged escaped
   and cut to 200 characters.
@@ -60,10 +62,11 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   data would expand once decoded; a batch is decoded only as it goes out,
   one at a time (one waits for the stream, never a backlog). A batch is sent at most 5
   times (`MAX_BATCH_SENDS`: the first send, resends after a reconnect,
-  retries); one the healer never acknowledges is then given up and counted
-  as dropped, so it can't keep the link in a loop. A reconnect charges a send
-  only to the oldest pending batch (the one the healer stopped at), so the
-  batches behind it are not given up with it. Treatment results go out
+  retries, every one counted); one the healer never acknowledges is then
+  given up and counted as dropped, so it can't keep the link in a loop.
+  After a reconnect only the oldest pending batch (the one the healer
+  stopped at) is sent at first; the ones behind it follow once the healer
+  acknowledges it, so they are neither resent nor given up with it. Treatment results go out
   before anything else, and one flush sends only the signals buffered when
   it started, so a flood of signals can't hold back results or heartbeats.
 - **Signal text is made safe to store.** NUL becomes U+FFFD in every string

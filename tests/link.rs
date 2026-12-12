@@ -834,37 +834,66 @@ async fn a_rate_limit_of_zero_refuses_every_step() {
     h.stop().await;
 }
 
-/// The reconnect backoff starts over after a session that reached Welcome:
-/// a disconnect late in the life of the probe costs the minimum, not the
-/// maximum.
+/// Ends the session the probe is in and returns how long until a new one
+/// is ready.
+async fn drop_session(h: &common::Running, probe: &Probe) -> Duration {
+    ready(probe).await;
+    let session = probe.status().session;
+    h.healer.out.lock().unwrap().take();
+    let lost = std::time::Instant::now();
+    for _ in 0..1000 {
+        let st = probe.status();
+        if st.state == "ready" && st.session != session {
+            return lost.elapsed();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no new session: {:?}", probe.status());
+}
+
+/// A session that stayed up for the longest backoff starts the backoff
+/// over: a disconnect late in the life of the probe costs the minimum, not
+/// the maximum.
 #[tokio::test]
-async fn the_backoff_starts_over_after_a_session_that_got_ready() {
+async fn the_backoff_starts_over_after_a_session_that_stayed_up() {
+    let h = start(None, Acks::All).await;
+    let mut cfg = config(h.addr);
+    cfg.min_backoff = Duration::from_millis(50);
+    cfg.max_backoff = Duration::from_millis(600);
+    let probe = Probe::new(cfg).unwrap();
+    probe.start();
+    let mut waited = Duration::ZERO;
+    for _ in 0..4 {
+        ready(&probe).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        waited = drop_session(&h, &probe).await;
+    }
+    // Without the restart the last wait would be 400 ms or more.
+    assert!(
+        waited < Duration::from_millis(350),
+        "reconnecting took {waited:?}"
+    );
+    h.stop().await;
+}
+
+/// Sessions the healer ends soon after Welcome don't start the backoff
+/// over: the waits double, so such a healer gets no reconnect storm.
+#[tokio::test]
+async fn sessions_ended_soon_after_welcome_back_off() {
     let h = start(None, Acks::All).await;
     let mut cfg = config(h.addr);
     cfg.min_backoff = Duration::from_millis(50);
     cfg.max_backoff = Duration::from_secs(3);
     let probe = Probe::new(cfg).unwrap();
     probe.start();
-    let mut waited = Duration::ZERO;
-    for _ in 0..8 {
-        ready(&probe).await;
-        let session = probe.status().session;
-        // The healer ends the stream.
-        h.healer.out.lock().unwrap().take();
-        let lost = std::time::Instant::now();
-        for _ in 0..400 {
-            let st = probe.status();
-            if st.state == "ready" && st.session != session {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        waited = lost.elapsed();
+    let mut total = Duration::ZERO;
+    for _ in 0..4 {
+        let d = drop_session(&h, &probe).await;
+        total += d;
     }
-    assert!(
-        waited < Duration::from_secs(1),
-        "reconnecting took {waited:?}"
-    );
+    // 50 + 100 + 200 + 400 ms at least; with a restart after every Welcome,
+    // about 4 × 50 ms.
+    assert!(total >= Duration::from_millis(750), "{total:?}");
     h.stop().await;
 }
 

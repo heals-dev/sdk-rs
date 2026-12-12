@@ -7,11 +7,13 @@
 //! an ack with `retry` sends the batch again at the next heartbeat. Pending
 //! batches are bounded: past the limit the oldest is given up and reported
 //! as dropped. They live in memory. A pending batch is sent at most
-//! [`MAX_BATCH_SENDS`] times: one the healer never acknowledges (say it can't
-//! store it) is then given up and reported as dropped, so it can't hold the
-//! link in a loop of resends. A reconnect charges only the oldest pending
-//! batch, so the batches behind one the healer can't take aren't given up
-//! with it.
+//! [`MAX_BATCH_SENDS`] times, every send counted: one the healer never
+//! acknowledges (say it can't store it) is then given up and reported as
+//! dropped, so it can't hold the link in a loop of resends. After a
+//! reconnect only the oldest pending batch goes at first; the ones behind it
+//! go once the healer acknowledges it, so the batches behind one the healer
+//! can't take are neither resent nor charged with it. The backoff starts
+//! over only after a session that stayed up for the longest backoff.
 //!
 //! Treatment results go out first: the loop prefers them to anything else,
 //! and one flush sends only the signals buffered when it started, so a flood
@@ -226,6 +228,11 @@ struct State {
     next_batch: u64,
     pending: BTreeMap<u64, Pending>,
     resend: BTreeSet<u64>,
+    /// After a reconnect: the oldest pending batch, sent alone, and the
+    /// batches that were pending behind it, sent (into `resend`) once the
+    /// healer acknowledges it. See [`Link::resend_pending`].
+    awaiting: Option<u64>,
+    held: Vec<u64>,
 }
 
 /// A batch awaiting its ack, kept encoded (see `State::buf`), and how many
@@ -430,6 +437,8 @@ impl Link {
                 next_batch: 1,
                 pending: BTreeMap::new(),
                 resend: BTreeSet::new(),
+                awaiting: None,
+                held: Vec::new(),
             }),
         }
     }
@@ -484,13 +493,17 @@ impl Link {
     pub(crate) async fn run(self: Arc<Self>) {
         let mut backoff = self.cfg.min_backoff;
         loop {
-            let mut reached = false;
-            let down = self.session(&mut reached).await;
+            let mut ready = None;
+            let down = self.session(&mut ready).await;
             self.set_status("disconnected", "");
-            // A session that got as far as Welcome starts the backoff over:
-            // otherwise, after a few disconnects in the life of the process,
-            // each one would cost the maximum.
-            if reached {
+            // A session that stayed up after its Welcome for at least the
+            // longest backoff starts the backoff over: otherwise, after a few
+            // disconnects in the life of the process, each one would cost
+            // the maximum. One that ends sooner doesn't, so a healer that
+            // keeps ending sessions soon after Welcome gets reconnects (each
+            // a TLS handshake and a resend) at most once per max_backoff,
+            // not twice a second.
+            if ready.is_some_and(|at: tokio::time::Instant| at.elapsed() >= self.cfg.max_backoff) {
                 backoff = self.cfg.min_backoff;
             }
             let wait = match &down {
@@ -568,7 +581,8 @@ impl Link {
             .map_err(|e| format!("{e:?}"))
     }
 
-    async fn session(self: &Arc<Self>, reached: &mut bool) -> Down {
+    /// One session; `ready` is set to when its Welcome came.
+    async fn session(self: &Arc<Self>, ready: &mut Option<tokio::time::Instant>) -> Down {
         self.set_status("connecting", "");
         let channel = match self.channel().await {
             Ok(c) => c,
@@ -621,7 +635,7 @@ impl Link {
             return Down::Lost("welcome for another connection".into());
         }
         self.set_status("ready", &welcome.session_id);
-        *reached = true;
+        *ready = Some(tokio::time::Instant::now());
         // Treatments are admitted only for this session (protocol 1.3).
         let session = welcome.session_id.clone();
         self.lock().acks = acknowledges(&welcome.protocol_version);
@@ -668,7 +682,11 @@ impl Link {
                 m = inbound.message() => match m.inspect(|_| silence.as_mut().reset(tokio::time::Instant::now() + idle)) {
                     Ok(Some(_)) if !inbound_count.counted(tokio::time::Instant::now()) => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
-                        healer_message::Body::BatchAck(a) => self.ack(&a),
+                        healer_message::Body::BatchAck(a) => {
+                            if self.ack(&a) && let Err(e) = self.resend_retries(&tx).await {
+                                return Down::Lost(e);
+                            }
+                        }
                         healer_message::Body::Heartbeat(_) => unconfirmed.answered(),
                         healer_message::Body::Treatment(req) => {
                             let env = req.envelope.unwrap_or_default();
@@ -800,6 +818,9 @@ impl Link {
             && let Some((oldest, gone)) = st.pending.pop_first()
         {
             st.resend.remove(&oldest);
+            if st.awaiting == Some(oldest) {
+                release(&mut st);
+            }
             st.dropped += gone.signals as u64 + gone.dropped;
             given_up = Some(Gone {
                 batch: oldest,
@@ -817,40 +838,57 @@ impl Link {
         tracing::warn!(patient = %self.cfg.patient, batch = g.batch, sends = g.sends, signals = g.signals, "{what}");
     }
 
-    fn ack(&self, a: &pb::BatchAck) {
+    /// Takes a BatchAck. True when it released the batches held behind the
+    /// oldest after a reconnect: they are then in `resend`, for the caller
+    /// to send.
+    fn ack(&self, a: &pb::BatchAck) -> bool {
         let mut st = self.lock();
         if !st.pending.contains_key(&a.batch_id) {
-            return;
+            return false;
         }
         if a.retry {
             st.resend.insert(a.batch_id);
+            false
         } else {
             st.pending.remove(&a.batch_id);
             st.resend.remove(&a.batch_id);
+            if st.awaiting == Some(a.batch_id) {
+                release(&mut st);
+                return true;
+            }
+            false
         }
     }
 
-    /// After Welcome every pending batch goes again; a healer that no longer
-    /// acknowledges gets them once, without ids. Each is decoded only as it
-    /// is sent (see [`Link::send_pending`]).
+    /// After Welcome the oldest pending batch goes again, alone; the ones
+    /// pending behind it are sent once the healer acknowledges it (see
+    /// [`Link::ack`]). A healer that ends the stream on a batch it can't take
+    /// does so on the oldest it hasn't acknowledged, so a reconnect costs it
+    /// one batch, not the backlog, and the batches behind are neither sent
+    /// nor charged until it has taken that one. Every send is charged, so no
+    /// batch goes more than [`MAX_BATCH_SENDS`] times. A healer that no
+    /// longer acknowledges gets every batch once, without ids. Each is
+    /// decoded only as it is sent (see [`Link::send_pending`]).
     async fn resend_pending(&self, tx: &Tx) -> Result<(), String> {
         let mut gone = Vec::new();
         let (ids, unacked): (Vec<u64>, Vec<Pending>) = {
             let mut st = self.lock();
             st.resend.clear();
+            st.awaiting = None;
+            st.held.clear();
             if st.acks {
-                // Only the oldest is charged a send: the healer reads in
-                // order, so a batch that ends the stream is the oldest one
-                // it didn't acknowledge, and the ones behind it may never
-                // have been read. Charging them all would give them up with
-                // it.
                 let mut ids: Vec<u64> = st.pending.keys().copied().collect();
-                if let Some(&oldest) = ids.first()
-                    && !charge(&mut st, oldest, &mut gone)
-                {
+                // The oldest that may still be sent; one sent
+                // MAX_BATCH_SENDS times is given up on the way.
+                while let Some(&oldest) = ids.first() {
                     ids.remove(0);
+                    if charge(&mut st, oldest, &mut gone) {
+                        st.awaiting = Some(oldest);
+                        st.held = ids;
+                        break;
+                    }
                 }
-                (ids, Vec::new())
+                (st.awaiting.into_iter().collect(), Vec::new())
             } else {
                 let unacked = std::mem::take(&mut st.pending).into_values().collect();
                 (Vec::new(), unacked)
@@ -911,6 +949,17 @@ struct Gone {
 /// false when it is gone or has been sent [`MAX_BATCH_SENDS`] times: then it
 /// is given up, its signals are reported as dropped, and it is added to
 /// `gone` for the log.
+/// Sends the batches held behind the one a reconnect sent first (see
+/// [`Link::resend_pending`]): into `resend`, each to be charged as it goes.
+fn release(st: &mut State) {
+    st.awaiting = None;
+    for id in std::mem::take(&mut st.held) {
+        if st.pending.contains_key(&id) {
+            st.resend.insert(id);
+        }
+    }
+}
+
 fn charge(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> bool {
     let Some(p) = st.pending.get_mut(&id) else {
         return false;
@@ -923,6 +972,9 @@ fn charge(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> bool {
         return false;
     };
     st.resend.remove(&id);
+    if st.awaiting == Some(id) {
+        release(st);
+    }
     st.dropped += given.signals as u64 + given.dropped;
     gone.push(Gone {
         batch: id,
@@ -1078,6 +1130,8 @@ mod tests {
             next_batch: 1,
             pending: BTreeMap::new(),
             resend: BTreeSet::new(),
+            awaiting: None,
+            held: Vec::new(),
         };
         st.buf.push_back(big(MAX_SIGNAL_BYTES + 1).encode_to_vec());
         for _ in 0..20 {
@@ -1391,6 +1445,57 @@ mod tests {
         assert!(l.lock().pending.contains_key(&2));
     }
 
+    /// After a reconnect only the oldest pending batch goes, and the ones
+    /// behind it once the healer acknowledges it; each send is charged, so
+    /// a healer that keeps ending sessions gets no batch more than
+    /// MAX_BATCH_SENDS times.
+    #[tokio::test]
+    async fn a_reconnect_sends_the_backlog_only_after_the_oldest_is_taken() {
+        let l = link(100);
+        l.lock().acks = true;
+        for _ in 0..3 {
+            l.enqueue(signal());
+        }
+        let (tx, mut rx) = mpsc::channel(64);
+        l.flush(&tx, 1).await.unwrap();
+        while rx.try_recv().is_ok() {}
+        let ids = |rx: &mut mpsc::Receiver<pb::ProbeMessage>| {
+            let mut ids = Vec::new();
+            while let Ok(m) = rx.try_recv() {
+                if let Some(probe_message::Body::Signals(b)) = m.body {
+                    ids.push(b.batch_id);
+                }
+            }
+            ids
+        };
+        // The healer ends every session before acknowledging anything.
+        for _ in 0..3 {
+            l.resend_pending(&tx).await.unwrap();
+            assert_eq!(ids(&mut rx), vec![1]);
+        }
+        assert_eq!(l.lock().pending[&2].sends, 1);
+        // Now it takes batch 1: the rest go, each charged.
+        assert!(l.ack(&pb::BatchAck {
+            batch_id: 1,
+            ..Default::default()
+        }));
+        l.resend_retries(&tx).await.unwrap();
+        assert_eq!(ids(&mut rx), vec![2, 3]);
+        assert_eq!(l.lock().pending[&2].sends, 2);
+        // Ending every session from here, no batch goes more than
+        // MAX_BATCH_SENDS times.
+        let mut sent = std::collections::HashMap::from([(2, 2), (3, 2)]);
+        for _ in 0..20 {
+            l.resend_pending(&tx).await.unwrap();
+            for id in ids(&mut rx) {
+                *sent.entry(id).or_insert(0) += 1;
+            }
+        }
+        assert!(sent.values().all(|&n| n <= MAX_BATCH_SENDS), "{sent:?}");
+        let st = l.status();
+        assert_eq!((st.pending, st.dropped), (0, 2), "{st:?}");
+    }
+
     /// Buffered and pending signals are held encoded: memory is bounded by
     /// their encoded size, however compact data would expand decoded.
     #[tokio::test]
@@ -1460,8 +1565,9 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(msg(probe_message::Body::Heartbeat(Default::default())))
             .unwrap();
+        l.lock().resend.extend([1, 2, 3]);
         let sender = l.clone();
-        let resend = async move { sender.resend_pending(&tx).await };
+        let resend = async move { sender.resend_retries(&tx).await };
         tokio::pin!(resend);
         // Polled once: it waits to send batch 1.
         assert!(
