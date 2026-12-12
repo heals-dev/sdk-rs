@@ -6,7 +6,18 @@
 //! BatchAck; after a reconnect pending batches are sent again, oldest first;
 //! an ack with `retry` sends the batch again at the next heartbeat. Pending
 //! batches are bounded: past the limit the oldest is given up and reported
-//! as dropped. They live in memory.
+//! as dropped. They live in memory. A pending batch is sent at most
+//! [`MAX_BATCH_SENDS`] times: one the healer never acknowledges (say it can't
+//! store it) is then given up and reported as dropped, so it can't hold the
+//! link in a loop of resends.
+//!
+//! Treatment results go out first: the loop prefers them to anything else,
+//! and one flush sends only the signals buffered when it started, so a flood
+//! of signals can't hold back results, heartbeats or retries. A result whose
+//! session ends before it is sent can't reach the healer on another session
+//! (it takes a result only on the session the step was issued for): the
+//! executor logs it and rolls an applied step back here
+//! ([`Executor::undelivered`]).
 //!
 //! Each connection's Hello carries 16 fresh random bytes (`probe_nonce`); a
 //! Welcome whose session id doesn't start with their hex and a "." is not for
@@ -22,6 +33,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,12 +61,17 @@ pub const MAX_TREATMENTS: usize = 4;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the healer has to answer Hello.
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
-/// The largest message the healer may send.
-pub const MAX_RECV_BYTES: usize = 4 << 20;
+/// The largest message the healer may send. A treatment step's params are
+/// at most 4 KiB of JSON and a signed step about 10 KiB, so this leaves
+/// room while bounding what one unverified message can expand to here.
+pub const MAX_RECV_BYTES: usize = 64 << 10;
 /// A signal larger than this once encoded is dropped and counted.
 pub const MAX_SIGNAL_BYTES: usize = 64 << 10;
 /// The most a batch carries, encoded.
 pub const MAX_BATCH_BYTES: usize = 1 << 20;
+/// How many times a pending batch is sent (first send, resends after a
+/// reconnect, retries) before it is given up and reported as dropped.
+pub const MAX_BATCH_SENDS: u32 = 5;
 /// How long one message to the healer may wait to go out.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -144,6 +161,8 @@ pub(crate) struct Link {
     st: Mutex<State>,
     /// One permit for each treatment step running ([`MAX_TREATMENTS`]).
     slots: Arc<tokio::sync::Semaphore>,
+    /// Steps refused for want of a slot, for sampling their log line.
+    busy: AtomicU64,
 }
 
 struct State {
@@ -154,8 +173,35 @@ struct State {
     sent: u64,
     acks: bool,
     next_batch: u64,
-    pending: BTreeMap<u64, pb::SignalBatch>,
+    pending: BTreeMap<u64, Pending>,
     resend: BTreeSet<u64>,
+}
+
+/// A batch awaiting its ack, and how many times it has been sent.
+struct Pending {
+    batch: pb::SignalBatch,
+    sends: u32,
+}
+
+/// The session's treatment results waiting to go out. However the session
+/// ends (an error, or the link task aborted), the results still here are
+/// handed to the executor as undelivered, and later sends fail at once.
+struct Results {
+    rx: mpsc::Receiver<pb::TreatmentResult>,
+    exec: Arc<Executor>,
+}
+
+impl Drop for Results {
+    fn drop(&mut self) {
+        self.rx.close();
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        while let Ok(res) = self.rx.try_recv() {
+            let exec = self.exec.clone();
+            rt.spawn(async move { exec.undelivered(res).await });
+        }
+    }
 }
 
 enum Down {
@@ -175,6 +221,7 @@ impl Link {
             cfg,
             exec,
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_TREATMENTS)),
+            busy: AtomicU64::new(0),
             st: Mutex::new(State {
                 buf: VecDeque::new(),
                 dropped: 0,
@@ -376,17 +423,33 @@ impl Link {
         );
         let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + hb, hb);
         // Results go out through this loop: one writer for the stream.
-        let (results_tx, mut results) = mpsc::channel::<pb::TreatmentResult>(8);
+        let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
+        let mut results = Results {
+            rx,
+            exec: self.exec.clone(),
+        };
 
         loop {
+            // Results first, so nothing else can hold them back.
             tokio::select! {
+                biased;
+                Some(res) = results.rx.recv() => {
+                    // Not in the stream's queue: it never reached the healer.
+                    if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(res.clone()))).await {
+                        self.exec.undelivered(res).await;
+                        return Down::Lost(e);
+                    }
+                }
                 m = inbound.message() => match m {
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::BatchAck(a) => self.ack(&a),
                         healer_message::Body::Treatment(req) => {
                             let env = req.envelope.unwrap_or_default();
                             let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-                                tracing::warn!(patient = %self.cfg.patient, max = MAX_TREATMENTS, "heals: treatment refused: too many in flight");
+                                let n = self.busy.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n == 1 || n.is_multiple_of(100) {
+                                    tracing::warn!(patient = %self.cfg.patient, max = MAX_TREATMENTS, refused = n, "heals: treatment refused: too many in flight");
+                                }
                                 let busy = crate::treat::rejected(&env, None, crate::admission::Reason::RateLimited);
                                 if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(busy))).await {
                                     return Down::Lost(e);
@@ -394,12 +457,17 @@ impl Link {
                                 continue;
                             };
                             let (exec, patient, session, rtx) = (self.exec.clone(), self.cfg.patient.clone(), session.clone(), results_tx.clone());
-                            // When the session ends its receiver is dropped, so
+                            // When the session ends its receiver is closed, so
                             // this send fails at once instead of waiting, and a
-                            // step still queued then is refused, not run.
+                            // step still queued then is refused, not run. The
+                            // slot is held until the result is queued (or
+                            // handled as undelivered), so results waiting to
+                            // go out are bounded too.
                             tokio::spawn(async move {
                                 let res = exec.handle(&patient, &session, &env, || !rtx.is_closed()).await;
-                                let _ = rtx.send(res).await;
+                                if let Err(mpsc::error::SendError(res)) = rtx.send(res).await {
+                                    exec.undelivered(res).await;
+                                }
                                 drop(permit);
                             });
                         }
@@ -409,11 +477,6 @@ impl Link {
                     Ok(None) => return Down::Lost("healer closed the stream".into()),
                     Err(e) => return Down::Lost(e.to_string()),
                 },
-                Some(res) = results.recv() => {
-                    if let Err(e) = send(&tx, msg(probe_message::Body::TreatmentResult(res))).await {
-                        return Down::Lost(e);
-                    }
-                }
                 _ = beat.tick() => {
                     let at = Some(std::time::SystemTime::now().into());
                     if let Err(e) = send(&tx, msg(probe_message::Body::Heartbeat(pb::Heartbeat { at }))).await {
@@ -432,11 +495,17 @@ impl Link {
         }
     }
 
+    /// Sends the signals buffered when it starts, and no more: signals
+    /// reported meanwhile wait for the next flush, so a steady flood can't
+    /// keep the loop from results, heartbeats and retries.
     async fn flush(&self, tx: &Tx, max_batch: usize) -> Result<(), String> {
+        let mut budget = self.lock().buf.len();
         loop {
             let (signals, dropped) = {
                 let mut st = self.lock();
-                let signals = take(&mut st, max_batch);
+                let before = st.buf.len();
+                let signals = take(&mut st, max_batch.min(budget));
+                budget -= before - st.buf.len();
                 (signals, std::mem::take(&mut st.dropped))
             };
             if signals.is_empty() && dropped == 0 {
@@ -456,6 +525,9 @@ impl Link {
                 return Err(e);
             }
             self.lock().sent += count;
+            if budget == 0 {
+                return Ok(());
+            }
         }
     }
 
@@ -483,12 +555,18 @@ impl Link {
         }
         batch.batch_id = st.next_batch;
         st.next_batch += 1;
-        st.pending.insert(batch.batch_id, batch.clone());
+        st.pending.insert(
+            batch.batch_id,
+            Pending {
+                batch: batch.clone(),
+                sends: 1,
+            },
+        );
         if st.pending.len() > self.cfg.max_pending
             && let Some((oldest, gone)) = st.pending.pop_first()
         {
             st.resend.remove(&oldest);
-            st.dropped += gone.signals.len() as u64 + gone.dropped;
+            st.dropped += gone.batch.signals.len() as u64 + gone.batch.dropped;
             tracing::warn!(patient = %self.cfg.patient, batch = oldest, "heals: no ack for batch; signals dropped");
         }
         true
@@ -514,11 +592,17 @@ impl Link {
             let mut st = self.lock();
             st.resend.clear();
             if st.acks {
-                st.pending.values().cloned().collect()
+                let ids: Vec<u64> = st.pending.keys().copied().collect();
+                ids.into_iter()
+                    .filter_map(|id| self.attempt(&mut st, id))
+                    .collect()
             } else {
                 std::mem::take(&mut st.pending)
                     .into_values()
-                    .map(|b| pb::SignalBatch { batch_id: 0, ..b })
+                    .map(|p| pb::SignalBatch {
+                        batch_id: 0,
+                        ..p.batch
+                    })
                     .collect()
             }
         };
@@ -529,11 +613,28 @@ impl Link {
         let batches: Vec<pb::SignalBatch> = {
             let mut st = self.lock();
             let ids = std::mem::take(&mut st.resend);
-            ids.iter()
-                .filter_map(|id| st.pending.get(id).cloned())
+            ids.into_iter()
+                .filter_map(|id| self.attempt(&mut st, id))
                 .collect()
         };
         send_all(tx, batches).await
+    }
+
+    /// The pending batch `id`, to send once more, or `None` when it is gone or
+    /// has been sent [`MAX_BATCH_SENDS`] times: then it is given up and its
+    /// signals are reported as dropped.
+    fn attempt(&self, st: &mut State, id: u64) -> Option<pb::SignalBatch> {
+        let p = st.pending.get_mut(&id)?;
+        if p.sends < MAX_BATCH_SENDS {
+            p.sends += 1;
+            return Some(p.batch.clone());
+        }
+        let gone = st.pending.remove(&id)?;
+        st.resend.remove(&id);
+        st.dropped += gone.batch.signals.len() as u64 + gone.batch.dropped;
+        tracing::warn!(patient = %self.cfg.patient, batch = id, sends = MAX_BATCH_SENDS, signals = gone.batch.signals.len(),
+            "heals: batch never acknowledged; signals dropped");
+        None
     }
 }
 
@@ -699,6 +800,96 @@ mod tests {
             send(&tx, beat()).await.unwrap_err(),
             "stream closed".to_string()
         );
+    }
+
+    fn link(max_buffer: usize) -> Arc<Link> {
+        let exec = Executor::new(
+            Default::default(),
+            None,
+            Arc::new(Default::default()),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        Arc::new(Link::new(
+            LinkConfig {
+                addr: "127.0.0.1:1".into(),
+                patient: "p".into(),
+                probe_version: "0".into(),
+                probe_kind: "sdk-rs".into(),
+                max_buffer,
+                flush_every: Duration::from_millis(500),
+                min_backoff: Duration::from_millis(500),
+                max_backoff: Duration::from_secs(30),
+                max_pending: 64,
+                tls: None,
+                remedies: Vec::new(),
+            },
+            Arc::new(exec),
+        ))
+    }
+
+    fn signal() -> pb::Signal {
+        pb::Signal {
+            id: crate::new_id(),
+            ..Default::default()
+        }
+    }
+
+    /// While signals keep coming, one flush still ends: it sends only what
+    /// was buffered when it started, so the loop gets back to results.
+    #[tokio::test]
+    async fn a_flush_ends_while_signals_keep_coming() {
+        let l = link(10_000);
+        for _ in 0..30 {
+            l.enqueue(signal());
+        }
+        // Room for one message, so the flood runs while the flush sends.
+        let (tx, mut rx) = mpsc::channel(1);
+        let flood = l.clone();
+        let reader = tokio::spawn(async move {
+            let mut batches = 0;
+            while rx.recv().await.is_some() {
+                batches += 1;
+                // Each batch sent, 10 more signals arrive.
+                for _ in 0..10 {
+                    flood.enqueue(signal());
+                }
+            }
+            batches
+        });
+        tokio::time::timeout(Duration::from_secs(5), l.flush(&tx, 10))
+            .await
+            .expect("a flush never ended under a flood of signals")
+            .unwrap();
+        drop(tx);
+        assert_eq!(reader.await.unwrap(), 3);
+        assert_eq!(l.status().buffered, 30);
+    }
+
+    /// A batch the healer never acknowledges is sent MAX_BATCH_SENDS times in
+    /// all, then given up and counted as dropped.
+    #[tokio::test]
+    async fn a_batch_is_sent_a_bounded_number_of_times() {
+        let l = link(100);
+        l.lock().acks = true;
+        l.enqueue(signal());
+        let (tx, mut rx) = mpsc::channel(64);
+        l.flush(&tx, 10).await.unwrap();
+        assert!(rx.try_recv().is_ok());
+        let mut sends = 1;
+        for _ in 0..10 {
+            l.resend_pending(&tx).await.unwrap();
+            l.lock().resend.insert(1);
+            l.resend_retries(&tx).await.unwrap();
+            while rx.try_recv().is_ok() {
+                sends += 1;
+            }
+        }
+        assert_eq!(sends, MAX_BATCH_SENDS);
+        let st = l.status();
+        assert_eq!((st.pending, st.dropped), (0, 1));
     }
 
     #[test]

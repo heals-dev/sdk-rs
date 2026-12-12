@@ -623,6 +623,67 @@ async fn a_message_over_the_receive_limit_ends_the_session() {
     h.stop().await;
 }
 
+/// The receive limit is 64 KiB: a 100 KiB message (well under the old
+/// 4 MiB) ends the session too.
+#[tokio::test]
+async fn a_message_over_64_kib_ends_the_session() {
+    let mut h = start(None, Acks::All).await;
+    *h.healer.welcome.lock().unwrap() = common::WelcomeMode::Big;
+    let probe = Probe::new(config(h.addr)).unwrap();
+    probe.start();
+    hello_within(&mut h, 8).await;
+    hello_within(&mut h, 8).await;
+    h.stop().await;
+}
+
+/// A step that finishes after its session ended can't report to the
+/// healer: an applied one is rolled back here.
+#[tokio::test]
+async fn a_step_applied_after_its_session_ended_is_rolled_back_here() {
+    let h = start(None, Acks::All).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_secs(2);
+    let probe = Probe::new(cfg).unwrap();
+    let count = Arc::new(AtomicI64::new(0));
+    let applied = Arc::new(AtomicI64::new(0));
+    let (c1, c2, a) = (count.clone(), count.clone(), applied.clone());
+    probe
+        .remedy(
+            Remedy::new("slow", "Takes 400 ms, then counts one up.")
+                .apply(move |_| {
+                    let (c, a) = (c1.clone(), a.clone());
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        c.fetch_add(1, Ordering::SeqCst);
+                        a.fetch_add(1, Ordering::SeqCst);
+                        Ok(undo(()))
+                    }
+                })
+                .rollback(move |_| {
+                    let c = c2.clone();
+                    async move {
+                        c.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }),
+        )
+        .unwrap();
+    probe.start();
+    ready(&probe).await;
+    send_steps(&h, &key, "slow", 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop().await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(applied.load(Ordering::SeqCst), 1, "the step never ran");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "an applied step whose result was lost stayed applied"
+    );
+}
+
 /// The kill switch is read again right before the remedy runs: validation
 /// may turn it on.
 #[tokio::test]

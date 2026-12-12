@@ -25,13 +25,13 @@ use std::time::Duration;
 
 pub use error::Error;
 pub use link::{
-    CONNECT_TIMEOUT, MAX_BATCH_BYTES, MAX_RECV_BYTES, MAX_SIGNAL_BYTES, MAX_TREATMENTS,
-    PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
+    CONNECT_TIMEOUT, MAX_BATCH_BYTES, MAX_BATCH_SENDS, MAX_RECV_BYTES, MAX_SIGNAL_BYTES,
+    MAX_TREATMENTS, PROTOCOL_VERSION, Status, WELCOME_TIMEOUT,
 };
 pub use remedy::{BlastRadius, BoxError, Domain, Params, Remedy, Reversibility, Undo, undo};
-pub use signal::{Severity, Signal};
+pub use signal::{MAX_DATA_DEPTH, Severity, Signal};
 pub use tls::{HEALER_ID, Tls, client_tls, client_tls_for, provider as tls_provider};
-pub use treat::{MAX_UNDO, UNDO_TTL};
+pub use treat::{MAX_BAD_SIGNATURES, MAX_UNDO, UNDO_TTL};
 
 /// Version of this SDK, sent in Hello.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

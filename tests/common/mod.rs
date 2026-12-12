@@ -37,6 +37,8 @@ pub enum WelcomeMode {
     Mute,
     /// A proper Welcome, then one message over the probe's receive limit.
     Huge,
+    /// A proper Welcome, then one message of 100 KiB.
+    Big,
 }
 
 thread_local! {
@@ -109,10 +111,15 @@ impl probe_link_server::ProbeLink for FakeHealer {
                                 body: Some(healer_message::Body::Welcome(w)),
                             }))
                             .await;
-                        if mode == WelcomeMode::Huge {
+                        if mode == WelcomeMode::Huge || mode == WelcomeMode::Big {
+                            let size = if mode == WelcomeMode::Big {
+                                100 << 10
+                            } else {
+                                heals::MAX_RECV_BYTES + 1
+                            };
                             let q = pb::Query {
                                 query_id: "q".into(),
-                                name: "x".repeat(heals::MAX_RECV_BYTES + 1),
+                                name: "x".repeat(size),
                                 ..Default::default()
                             };
                             let _ = tx

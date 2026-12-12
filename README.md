@@ -35,7 +35,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   whose every address is loopback (the probe then dials that address);
   `Probe::new` refuses any other address. Connecting (TCP and TLS) and the
   healer's Welcome each have a 10 s deadline, and a message from the healer
-  may be at most 4 MiB (`MAX_RECV_BYTES`). A message to the healer that
+  may be at most 64 KiB (`MAX_RECV_BYTES`; a signed step is about 10 KiB),
+  so one unverified message can't make the service allocate much. A message to the healer that
   can't go out within 10 s (a stalled stream) counts as a lost connection:
   the probe reconnects with backoff. Text from the healer is logged escaped
   and cut to 200 characters.
@@ -46,7 +47,16 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them, and sent again after a reconnect (protocol 1.2 and later).
   A batch carries at most 1 MiB; a signal over 64 KiB encoded is dropped and
-  counted when it is reported, never buffered.
+  counted when it is reported, never buffered. A batch is sent at most 5
+  times (`MAX_BATCH_SENDS`: the first send, resends after a reconnect,
+  retries); one the healer never acknowledges is then given up and counted
+  as dropped, so it can't keep the link in a loop. Treatment results go out
+  before anything else, and one flush sends only the signals buffered when
+  it started, so a flood of signals can't hold back results or heartbeats.
+- **Signal text is made safe to store.** NUL becomes U+FFFD in every string
+  (kind, source, subject, data keys and values at any depth). Data may nest
+  at most 16 levels (`MAX_DATA_DEPTH`; the data object is level 1); deeper
+  data is refused with `Error::Signal`.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only with `allow_ed25519`), this patient, not expired (30 s skew; a step issued more than 30 s in the
@@ -69,7 +79,19 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   (`UNDO_TTL`); past either bound the oldest is forgotten, and a rollback of a
   forgotten reference is refused (`invalid_params`).
   Steps run one at a time; at most 4 (`MAX_TREATMENTS`) are in flight, and a
-  step past that is refused (`rate_limited`) without running.
+  step past that is refused (`rate_limited`) without running. A remedy error
+  whose text can't be rendered is still a failure. Refusals are logged
+  sampled (the first, then every 100th, with the count). After 10 bad
+  signatures in a minute (`MAX_BAD_SIGNATURES`) every step is refused
+  (`rate_limited`) without checking its signature, until the minute has
+  passed.
+- **A result that can't be delivered is not lost silently.** The healer
+  takes a result only on the session the step was issued for, so when that
+  session ends while a step runs, its result can't be sent on a later one:
+  the healer marks the step `unknown` and freezes the patient for a person to
+  look at. The probe logs the result (treatment, step, outcome, undo_ref)
+  as a warning, and rolls an applied step back here at once, with the
+  remedy's deadline (the undo is used up), unless the kill switch is on.
 - **Params arrive as JSON:** a `serde_json` object; numbers are `f64`.
   Remedies are async; do blocking work with `tokio::task::spawn_blocking`.
 
@@ -126,3 +148,8 @@ Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not publi
 ## Known limits
 
 - Pending batches live in memory: a restart of the service loses them.
+- A treatment result is not sent again after a reconnect: the healer
+  accepts it only on the session the step was issued for. An applied step
+  whose result was lost is rolled back here instead (see above); one that
+  can't be rolled back (forward-only, or the kill switch on) stays applied,
+  and only the log says so.

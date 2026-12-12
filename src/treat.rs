@@ -9,10 +9,19 @@
 //! Undo values are bounded: at most [`MAX_UNDO`] are kept, each for at most
 //! [`UNDO_TTL`]. Past either bound the oldest is forgotten, and a rollback of
 //! a forgotten ref is refused (`invalid_params`, as for any unknown undo_ref).
+//!
+//! Refusals are logged sampled: the first, then every 100th, with the
+//! running count. After [`MAX_BAD_SIGNATURES`] bad signatures within a
+//! minute, every step is refused `rate_limited` without checking its
+//! signature, until the minute has passed.
+//!
+//! A step whose result can't reach the healer (its session ended while it
+//! ran) is logged with its outcome and undo_ref, and an applied one is
+//! rolled back here at once (see [`Executor::undelivered`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use prost::Message;
@@ -27,6 +36,9 @@ pub const MAX_UNDO: usize = 1000;
 /// How long an undo value is kept. The healer rolls back within its settle
 /// window, minutes after the apply.
 pub const UNDO_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Bad signatures in a minute past which steps are refused (`rate_limited`)
+/// without checking their signature.
+pub const MAX_BAD_SIGNATURES: usize = 10;
 
 pub(crate) struct Executor {
     keys: HashMap<String, Key>,
@@ -40,12 +52,16 @@ pub(crate) struct Executor {
     /// so a restart or stop/start (an empty store) can't readmit a step.
     started: SystemTime,
     state: Mutex<State>,
+    /// Steps refused so far, for sampling the refusal log.
+    refusals: AtomicU64,
 }
 
 #[derive(Default)]
 struct State {
     nonces: HashMap<String, SystemTime>,
     recent: Vec<SystemTime>,
+    /// When steps were refused for a bad signature, in the last minute.
+    bad_signatures: Vec<SystemTime>,
     /// Bounded by count ([`MAX_UNDO`]) and age ([`UNDO_TTL`]).
     undo: HashMap<String, Kept>,
     /// Order of insertion into `undo`: the lowest is the oldest.
@@ -108,6 +124,7 @@ impl Executor {
             kill,
             started: SystemTime::now(),
             state: Mutex::new(State::default()),
+            refusals: AtomicU64::new(0),
         }
     }
 
@@ -128,11 +145,16 @@ impl Executor {
     ) -> TreatmentResult {
         let mut guard = self.state.lock().await;
         if !live() {
-            tracing::warn!(reason = Reason::Replay.as_str(), patient = %self.patient, "heals: treatment refused: its session ended");
+            self.refused(Reason::Replay, "its session ended");
             return rejected(env, None, Reason::Replay);
         }
         let now = SystemTime::now();
         prune(&mut guard, now);
+        // A peer that keeps sending bad signatures gets no more verifying.
+        if guard.bad_signatures.len() >= MAX_BAD_SIGNATURES {
+            self.refused(Reason::RateLimited, "too many bad signatures");
+            return rejected(env, None, Reason::RateLimited);
+        }
 
         let mut params: Option<Params> = None;
         let admitted = {
@@ -189,7 +211,10 @@ impl Executor {
         let step = match admitted {
             Ok(step) => step,
             Err(refusal) => {
-                tracing::warn!(reason = refusal.reason.as_str(), patient = %self.patient, "heals: treatment refused");
+                if refusal.reason == Reason::BadSignature {
+                    guard.bad_signatures.push(now);
+                }
+                self.refused(refusal.reason, "");
                 return rejected(env, refusal.step.map(|s| *s), refusal.reason);
             }
         };
@@ -199,19 +224,19 @@ impl Executor {
             params.as_ref(),
         ) && let Err(e) = validated(self.timeout, check, p.clone()).await
         {
-            tracing::warn!(reason = Reason::InvalidParams.as_str(), patient = %self.patient, error = %crate::logged(&e), "heals: treatment refused");
+            self.refused(Reason::InvalidParams, &crate::logged(&e));
             return rejected(env, Some(step), Reason::InvalidParams);
         }
         guard.recent.push(now);
         // Validation may have taken a while: the switch is read again right
         // before the remedy (or rollback) runs.
         if self.kill.load(Ordering::SeqCst) {
-            tracing::warn!(reason = Reason::KillSwitch.as_str(), patient = %self.patient, "heals: treatment refused");
+            self.refused(Reason::KillSwitch, "");
             return rejected(env, Some(step), Reason::KillSwitch);
         }
         // So may the session have ended.
         if !live() {
-            tracing::warn!(reason = Reason::Replay.as_str(), patient = %self.patient, "heals: treatment refused: its session ended");
+            self.refused(Reason::Replay, "its session ended");
             return rejected(env, Some(step), Reason::Replay);
         }
         let result = self
@@ -220,6 +245,62 @@ impl Executor {
         tracing::info!(treatment = %crate::logged(&step.treatment_id), step = step.step_index, remedy = %crate::logged(&step.remedy),
             outcome = ?Outcome::try_from(result.outcome).unwrap_or(Outcome::Unspecified), "heals: treatment step");
         result
+    }
+
+    /// Logs a refusal: the first, then every 100th, with the running count,
+    /// so a peer can't flood the log with refused steps.
+    fn refused(&self, reason: Reason, why: &str) {
+        let n = self.refusals.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::warn!(reason = reason.as_str(), why, refused = n, patient = %self.patient, "heals: treatment refused");
+        }
+    }
+
+    /// A result its session ended before it could be sent. The healer takes
+    /// a result only on the session the step was issued for, so it can't be
+    /// sent on a later one: the healer marks the step `unknown` and freezes
+    /// the patient. The result is logged here with its undo_ref, and an
+    /// applied step is rolled back at once (with its deadline; the undo is
+    /// used up), since the healer can't roll back what it never heard of.
+    /// Not with the kill switch on. A step refused before it ran is only
+    /// logged at debug.
+    pub(crate) async fn undelivered(&self, res: TreatmentResult) {
+        let outcome = Outcome::try_from(res.outcome).unwrap_or(Outcome::Unspecified);
+        if outcome == Outcome::Rejected {
+            tracing::debug!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, patient = %self.patient, "heals: refusal not delivered: its session ended");
+            return;
+        }
+        tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, ?outcome, undo_ref = %res.undo_ref,
+            patient = %self.patient, "heals: treatment result not delivered: its session ended");
+        if outcome != Outcome::Applied || res.undo_ref.is_empty() {
+            return;
+        }
+        if self.kill.load(Ordering::SeqCst) {
+            tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                "heals: undelivered step not rolled back: the kill switch is on");
+            return;
+        }
+        let mut st = self.state.lock().await;
+        let rollback = st
+            .undo
+            .get(&res.undo_ref)
+            .and_then(|k| self.remedies.get(&k.remedy))
+            .and_then(|r| r.rollback.clone());
+        let (Some(rb), Some(kept)) = (rollback, st.undo.remove(&res.undo_ref)) else {
+            tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                "heals: undelivered step can't be rolled back here");
+            return;
+        };
+        match guarded(self.timeout, rb(kept.undo)).await {
+            Ok(()) => {
+                tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
+                patient = %self.patient, "heals: undelivered step rolled back here")
+            }
+            Err(e) => {
+                tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
+                error = %crate::logged(&e), patient = %self.patient, "heals: undelivered step: rollback failed")
+            }
+        }
     }
 
     async fn run(&self, st: &mut State, s: &TreatmentStep, params: Params) -> TreatmentResult {
@@ -271,7 +352,7 @@ async fn guarded<T: Send + 'static>(
     let mut task = tokio::spawn(fut);
     match tokio::time::timeout(timeout, &mut task).await {
         Ok(Ok(Ok(v))) => Ok(v),
-        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Ok(Err(e))) => Err(shown(&*e)),
         Ok(Err(join)) if join.is_panic() => Err("remedy panicked".into()),
         Ok(Err(join)) => Err(join.to_string()),
         Err(_) => {
@@ -279,6 +360,13 @@ async fn guarded<T: Send + 'static>(
             Err("deadline exceeded".into())
         }
     }
+}
+
+/// A remedy's error as text. A `Display` that panics still makes a failure,
+/// never a lost result.
+fn shown(e: &(dyn std::error::Error + Send + Sync)) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.to_string()))
+        .unwrap_or_else(|_| "remedy failed; its error can't be displayed".into())
 }
 
 /// Runs a remedy's sync `validate` on a blocking thread with a deadline: a
@@ -320,11 +408,13 @@ pub(crate) fn rejected(
 
 fn prune(st: &mut State, now: SystemTime) {
     st.nonces.retain(|_, until| *until >= now);
-    st.recent.retain(|t| {
+    let in_last_minute = |t: &SystemTime| {
         now.duration_since(*t)
             .map(|d| d < Duration::from_secs(60))
             .unwrap_or(true)
-    });
+    };
+    st.recent.retain(in_last_minute);
+    st.bad_signatures.retain(in_last_minute);
     st.undo.retain(|_, k| {
         now.duration_since(k.at)
             .map(|d| d < UNDO_TTL)
@@ -389,6 +479,148 @@ mod tests {
         assert_eq!(failed.outcome, Outcome::Failed as i32);
         // Gone, so validation refuses a second rollback (invalid_params).
         assert!(!st.undo.contains_key(&applied.undo_ref));
+    }
+
+    /// Counts warnings, for the log sampling test.
+    struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, e: &tracing::Event<'_>) {
+            if *e.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn reason(r: &TreatmentResult) -> pb::RejectReason {
+        pb::RejectReason::try_from(r.reject_reason).unwrap()
+    }
+
+    /// Refusals are logged sampled, whatever their number; and past
+    /// MAX_BAD_SIGNATURES in a minute a step is refused without verifying.
+    #[tokio::test]
+    async fn refusals_are_sampled_and_bad_signatures_cut_short() {
+        let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _log = tracing::subscriber::set_default(Warnings(warnings.clone()));
+        let exec = executor();
+        let env = SignedEnvelope {
+            key_id: "nobody".into(),
+            ..Default::default()
+        };
+        for _ in 0..MAX_BAD_SIGNATURES {
+            let r = exec.handle("p", "s", &env, || true).await;
+            assert_eq!(reason(&r), pb::RejectReason::BadSignature);
+        }
+        let r = exec.handle("p", "s", &env, || true).await;
+        assert_eq!(reason(&r), pb::RejectReason::RateLimited);
+        for _ in 0..239 {
+            exec.handle("p", "s", &env, || true).await;
+        }
+        // 250 refusals: the 1st, 100th and 200th are logged.
+        assert_eq!(warnings.load(Ordering::SeqCst), 3);
+        // A minute on, signatures are checked again.
+        prune(
+            &mut *exec.state.lock().await,
+            SystemTime::now() + Duration::from_secs(61),
+        );
+        assert!(exec.state.lock().await.bad_signatures.is_empty());
+    }
+
+    /// An error whose Display panics.
+    #[derive(Debug)]
+    struct Unprintable;
+
+    impl std::fmt::Display for Unprintable {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            panic!("can't print this")
+        }
+    }
+
+    impl std::error::Error for Unprintable {}
+
+    #[tokio::test]
+    async fn a_remedy_error_that_cant_be_displayed_still_fails() {
+        let odd = Remedy::new("odd", "d").apply(|_p| async { Err(Box::new(Unprintable) as _) });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("odd".to_string(), odd)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let step = TreatmentStep {
+            remedy: "odd".into(),
+            ..apply()
+        };
+        let res = exec
+            .run(&mut State::default(), &step, Params::default())
+            .await;
+        assert_eq!(res.outcome, Outcome::Failed as i32);
+        assert!(res.detail.contains("can't be displayed"), "{}", res.detail);
+    }
+
+    /// An applied step whose result never reached the healer is rolled back
+    /// here, its undo used up; not with the kill switch on.
+    #[tokio::test]
+    async fn an_undelivered_applied_step_is_rolled_back_here() {
+        let count = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (c1, c2) = (count.clone(), count.clone());
+        let bump = Remedy::new("bump", "d")
+            .apply(move |_p| {
+                let c = c1.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(undo(1_u8))
+                }
+            })
+            .rollback(move |_u| {
+                let c = c2.clone();
+                async move {
+                    c.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        let kill = Arc::new(AtomicBool::new(false));
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("bump".to_string(), bump)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            kill.clone(),
+        );
+        let applied = {
+            let mut st = exec.state.lock().await;
+            exec.run(&mut st, &apply(), Params::default()).await
+        };
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        exec.undelivered(applied.clone()).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert!(!exec.state.lock().await.undo.contains_key(&applied.undo_ref));
+        // Once only: the undo is used up.
+        exec.undelivered(applied).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+
+        kill.store(true, Ordering::SeqCst);
+        let applied = {
+            let mut st = exec.state.lock().await;
+            exec.run(&mut st, &apply(), Params::default()).await
+        };
+        exec.undelivered(applied).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

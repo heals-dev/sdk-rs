@@ -26,11 +26,32 @@ fn from_value(v: &Value) -> Json {
     }
 }
 
-/// A JSON object as a Struct.
+/// A JSON object as a Struct. Every NUL in a key or a string becomes
+/// U+FFFD: a store can refuse NUL, and a batch it can't store must not hold
+/// up the link.
 pub fn to_struct(m: &Map<String, Json>) -> Struct {
     Struct {
-        fields: m.iter().map(|(k, v)| (k.clone(), to_value(v))).collect(),
+        fields: m.iter().map(|(k, v)| (no_nul(k), to_value(v))).collect(),
     }
+}
+
+/// `s` with every NUL replaced by U+FFFD.
+pub fn no_nul(s: &str) -> String {
+    s.replace('\0', "\u{FFFD}")
+}
+
+/// Whether the object `m` nests no more than `max` levels: `m` itself is
+/// level 1, and each object or array in it one more. Never looks deeper
+/// than `max`, so a deep value can't exhaust the stack here.
+pub fn within_depth(m: &Map<String, Json>, max: usize) -> bool {
+    fn ok(v: &Json, left: usize) -> bool {
+        match v {
+            Json::Array(a) => left > 0 && a.iter().all(|v| ok(v, left - 1)),
+            Json::Object(o) => left > 0 && o.values().all(|v| ok(v, left - 1)),
+            _ => true,
+        }
+    }
+    max > 0 && m.values().all(|v| ok(v, max - 1))
 }
 
 fn to_value(v: &Json) -> Value {
@@ -38,7 +59,7 @@ fn to_value(v: &Json) -> Value {
         Json::Null => Kind::NullValue(0),
         Json::Bool(b) => Kind::BoolValue(*b),
         Json::Number(n) => Kind::NumberValue(n.as_f64().unwrap_or(0.0)),
-        Json::String(s) => Kind::StringValue(s.clone()),
+        Json::String(s) => Kind::StringValue(no_nul(s)),
         Json::Array(a) => Kind::ListValue(ListValue {
             values: a.iter().map(to_value).collect(),
         }),
