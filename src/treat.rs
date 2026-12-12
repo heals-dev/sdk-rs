@@ -289,55 +289,80 @@ impl Executor {
     /// Not with the kill switch on. A step refused before it ran is only
     /// logged at debug.
     pub(crate) async fn undelivered(&self, res: TreatmentResult) {
-        let outcome = Outcome::try_from(res.outcome).unwrap_or(Outcome::Unspecified);
-        if outcome == Outcome::Rejected {
-            tracing::debug!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, patient = %self.patient, "heals: refusal not delivered: its session ended");
-            return;
+        self.undelivered_all(vec![res]).await;
+    }
+
+    /// [`Executor::undelivered`] for all the results a session hands on at
+    /// once. Their rollbacks run under one hold of the lock, newest apply
+    /// first: an undo restores the state its apply found, so undoing an
+    /// older step first would let a newer undo bring its effect back.
+    pub(crate) async fn undelivered_all(&self, results: Vec<TreatmentResult>) {
+        let mut todo = Vec::new();
+        for res in results {
+            let outcome = Outcome::try_from(res.outcome).unwrap_or(Outcome::Unspecified);
+            if outcome == Outcome::Rejected {
+                tracing::debug!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, patient = %self.patient, "heals: refusal not delivered: its session ended");
+                continue;
+            }
+            tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, ?outcome, undo_ref = %res.undo_ref,
+                patient = %self.patient, "heals: treatment result not delivered: its session ended");
+            if matches!(outcome, Outcome::Applied | Outcome::Failed) && !res.undo_ref.is_empty() {
+                todo.push((res, outcome));
+            }
         }
-        tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, ?outcome, undo_ref = %res.undo_ref,
-            patient = %self.patient, "heals: treatment result not delivered: its session ended");
-        if !matches!(outcome, Outcome::Applied | Outcome::Failed) || res.undo_ref.is_empty() {
+        if todo.is_empty() {
             return;
         }
         let mut st = self.state.lock().await;
-        // An apply that overran and may still complete: rolled back as it
-        // lands (see `landed`).
-        if let Some(undelivered) = st.late.get_mut(&res.undo_ref) {
-            *undelivered = true;
-            tracing::warn!(undo_ref = %res.undo_ref, patient = %self.patient,
-                "heals: undelivered step overran; rolled back here if it completes");
-            return;
-        }
-        // FAILED outright, or a rollback: nothing to undo. One that overran
-        // and has completed since has its undo kept, and is rolled back.
-        if outcome == Outcome::Failed && !st.undo.contains_key(&res.undo_ref) {
-            return;
-        }
-        // Read after the lock wait: a running step may have held it for its
-        // deadline, and the switch may have been turned on meanwhile.
-        if self.kill.load(Ordering::SeqCst) {
-            tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
-                "heals: undelivered step not rolled back: the kill switch is on");
-            return;
-        }
-        let rollback = st
-            .undo
-            .get(&res.undo_ref)
-            .and_then(|k| self.remedies.get(&k.remedy))
-            .and_then(|r| r.rollback.clone());
-        let (Some(rb), Some(kept)) = (rollback, st.undo.remove(&res.undo_ref)) else {
-            tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
-                "heals: undelivered step can't be rolled back here");
-            return;
-        };
-        match guarded(self.timeout, move || rb(kept.undo)).await {
-            Ok(()) => {
-                tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
-                patient = %self.patient, "heals: undelivered step rolled back here")
+        let mut kept = Vec::new();
+        for (res, outcome) in todo {
+            // An apply that overran and may still complete: rolled back as
+            // it lands (see `Late::landed`).
+            if let Some(undelivered) = st.late.get_mut(&res.undo_ref) {
+                *undelivered = true;
+                tracing::warn!(undo_ref = %res.undo_ref, patient = %self.patient,
+                    "heals: undelivered step overran; rolled back here if it completes");
+                continue;
             }
-            Err(e) => {
-                tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
-                error = %crate::logged(&e), patient = %self.patient, "heals: undelivered step: rollback failed")
+            // FAILED outright, or a rollback: nothing to undo. One that
+            // overran and has completed since has its undo kept.
+            match st.undo.get(&res.undo_ref) {
+                Some(k) => kept.push((k.seq, res)),
+                None if outcome == Outcome::Failed => {}
+                None => {
+                    tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                        "heals: undelivered step can't be rolled back here");
+                }
+            }
+        }
+        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, res) in kept {
+            // Read after the lock wait: a running step may have held it for
+            // its deadline, and the switch may have been turned on meanwhile.
+            if self.kill.load(Ordering::SeqCst) {
+                tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                    "heals: undelivered step not rolled back: the kill switch is on");
+                continue;
+            }
+            let rollback = st
+                .undo
+                .get(&res.undo_ref)
+                .and_then(|k| self.remedies.get(&k.remedy))
+                .and_then(|r| r.rollback.clone());
+            let (Some(rb), Some(k)) = (rollback, st.undo.remove(&res.undo_ref)) else {
+                tracing::warn!(treatment = %crate::logged(&res.treatment_id), undo_ref = %res.undo_ref, patient = %self.patient,
+                    "heals: undelivered step can't be rolled back here");
+                continue;
+            };
+            match guarded(self.timeout, move || rb(k.undo)).await {
+                Ok(()) => {
+                    tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
+                    patient = %self.patient, "heals: undelivered step rolled back here")
+                }
+                Err(e) => {
+                    tracing::warn!(treatment = %crate::logged(&res.treatment_id), step = res.step_index, undo_ref = %res.undo_ref,
+                    error = %crate::logged(&e), patient = %self.patient, "heals: undelivered step: rollback failed")
+                }
             }
         }
     }
@@ -770,6 +795,56 @@ mod tests {
         );
         let st = exec.state.lock().await;
         assert!(!st.undo.contains_key(&res.undo_ref) && st.late.is_empty());
+    }
+
+    /// Undelivered applied steps a session hands on together are rolled
+    /// back newest first, so snapshot undos restore the original state.
+    #[tokio::test]
+    async fn undelivered_steps_are_rolled_back_newest_first() {
+        let state = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (s1, s2) = (state.clone(), state.clone());
+        let set = Remedy::new("set", "d")
+            .apply(move |p: Params| {
+                let s = s1.clone();
+                async move {
+                    let to = p["to"].as_i64().unwrap();
+                    Ok(undo(s.swap(to, Ordering::SeqCst)))
+                }
+            })
+            .rollback(move |u| {
+                let s = s2.clone();
+                async move {
+                    s.store(*u.downcast_ref::<i64>().unwrap(), Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        let exec = Executor::new(
+            HashMap::new(),
+            None,
+            Arc::new(HashMap::from([("set".to_string(), set)])),
+            "p".into(),
+            6,
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let step = TreatmentStep {
+            remedy: "set".into(),
+            ..apply()
+        };
+        let mut results = Vec::new();
+        for to in [1, 2] {
+            let mut st = exec.state.lock().await;
+            let p = serde_json::json!({ "to": to }).as_object().unwrap().clone();
+            results.push(exec.run(&mut st, &step, p).await);
+        }
+        assert_eq!(state.load(Ordering::SeqCst), 2);
+        // Handed on oldest first, as they were queued.
+        exec.undelivered_all(results).await;
+        assert_eq!(
+            state.load(Ordering::SeqCst),
+            0,
+            "an older step's effect came back"
+        );
     }
 
     /// An error whose Display panics.

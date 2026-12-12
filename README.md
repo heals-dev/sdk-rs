@@ -100,6 +100,8 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
   look at. The probe logs the result (treatment, step, outcome, undo_ref)
   as a warning, and rolls an applied step back here at once, with the
   remedy's deadline (the undo is used up), unless the kill switch is on.
+  Several such steps of one session are rolled back newest first, so each
+  undo restores the state its apply found.
 - **Params arrive as JSON:** a `serde_json` object; numbers are `f64`.
   Remedies are async; do blocking work with `tokio::task::spawn_blocking`
   (it outlives the deadline: see above).

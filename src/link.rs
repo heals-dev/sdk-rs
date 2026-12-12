@@ -197,9 +197,14 @@ impl Drop for Results {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let mut left = Vec::new();
         while let Ok(res) = self.rx.try_recv() {
+            left.push(res);
+        }
+        if !left.is_empty() {
+            // One task for all: rolled back newest first.
             let exec = self.exec.clone();
-            rt.spawn(async move { exec.undelivered(res).await });
+            rt.spawn(async move { exec.undelivered_all(left).await });
         }
     }
 }
