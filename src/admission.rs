@@ -269,8 +269,10 @@ fn fresh(step: &TreatmentStep, now: SystemTime, store_started: Option<SystemTime
     let (Some(issued), Some(expires)) = (time(&step.issued_at), time(&step.expires_at)) else {
         return false;
     };
-    now <= expires + SKEW
-        && issued <= now + SKEW
+    // Checked: a time from the message plus SKEW may pass the largest
+    // SystemTime, and such a step is simply not fresh.
+    expires.checked_add(SKEW).is_some_and(|e| now <= e)
+        && now.checked_add(SKEW).is_some_and(|n| issued <= n)
         && expires.duration_since(issued).unwrap_or_default() <= MAX_LIFETIME
         && store_started.is_none_or(|started| issued >= started)
 }

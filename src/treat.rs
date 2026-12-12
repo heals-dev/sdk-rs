@@ -1296,6 +1296,15 @@ pub(crate) mod tests {
     /// A signed apply of "bump" for patient "p" on session "s", issued at
     /// `issued` and valid for 10 s.
     fn signed(issued: SystemTime, nonce: u8) -> SignedEnvelope {
+        signed_until(issued, (issued + Duration::from_secs(10)).into(), nonce)
+    }
+
+    /// As [`signed`], expiring at `expires`.
+    fn signed_until(
+        issued: SystemTime,
+        expires: prost_types::Timestamp,
+        nonce: u8,
+    ) -> SignedEnvelope {
         use ed25519_dalek::Signer;
         let sk = ed25519_dalek::SigningKey::from_bytes(&SIGNER);
         let step = TreatmentStep {
@@ -1303,7 +1312,7 @@ pub(crate) mod tests {
             session_id: "s".into(),
             nonce: vec![nonce; 16],
             issued_at: Some(issued.into()),
-            expires_at: Some((issued + Duration::from_secs(10)).into()),
+            expires_at: Some(expires),
             ..apply()
         };
         let payload = step.encode_to_vec();
@@ -1312,6 +1321,20 @@ pub(crate) mod tests {
             payload,
             key_id: "k".into(),
             algorithm: admission::ED25519.into(),
+        }
+    }
+
+    /// A signed step whose expires_at is near the largest time a
+    /// `SystemTime` holds is refused as expired: adding the clock skew to it
+    /// doesn't overflow (and panic).
+    #[tokio::test]
+    async fn a_step_expiring_at_the_end_of_time_is_refused_not_a_panic() {
+        let t0 = SystemTime::now();
+        let exec = signed_executor(Manual::new(t0).clock());
+        for seconds in [i64::MAX, i64::MAX - 10, 253_402_300_799] {
+            let env = signed_until(t0, prost_types::Timestamp { seconds, nanos: 0 }, 1);
+            let r = exec.handle("p", "s", &env, || true).await;
+            assert_eq!(reason(&r), pb::RejectReason::Expired, "{seconds}: {r:?}");
         }
     }
 
