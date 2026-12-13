@@ -93,6 +93,41 @@ impl Remedy {
         }
     }
 
+    /// The remedy that does nothing, for `heals doctor --smoke`: a real heal,
+    /// end to end (signal, incident, a signed step applied here, verified,
+    /// kept), that changes nothing in the service. Opt-in: register it to
+    /// offer it.
+    ///
+    /// ```
+    /// # let probe = heals::Probe::new(heals::Config::new("checkout", "127.0.0.1:7443")).unwrap();
+    /// probe.remedy(heals::Remedy::smoke_noop()).unwrap();
+    /// ```
+    ///
+    /// It has the descriptor every heals probe gives it: `smoke_noop`,
+    /// level 0, reversible, domain `Ops`, blast radius `Process`. It takes
+    /// no params, and its undo does nothing either. The healer proposes it
+    /// only through its built-in `heals/smoke` runbook, which only its own
+    /// smoke signal triggers.
+    pub fn smoke_noop() -> Self {
+        Remedy::new(
+            "smoke_noop",
+            "Do nothing: the heals doctor --smoke heal. Changes nothing.",
+        )
+        .level(0)
+        .reversibility(Reversibility::Reversible)
+        .blast_radius(BlastRadius::Process)
+        .domain(Domain::Ops)
+        .validate(|params| {
+            if params.is_empty() {
+                Ok(())
+            } else {
+                Err("smoke_noop takes no params".into())
+            }
+        })
+        .apply(|_| async { Ok(undo(())) })
+        .rollback(|_| async { Ok(()) })
+    }
+
     /// 0 to 4; the healer's policy gate uses it, with reversibility.
     pub fn level(mut self, level: u32) -> Self {
         self.level = level;

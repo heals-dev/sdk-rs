@@ -1140,3 +1140,53 @@ async fn a_stalled_flush_doesnt_hold_a_session_past_its_age() {
     hello_within(&mut h, 4).await;
     h.stop().await;
 }
+
+#[tokio::test]
+async fn smoke_noop_is_offered_with_the_shared_descriptor_and_does_nothing() {
+    let mut h = start(None, Acks::All).await;
+    let key = healer_key(9);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    let probe = Probe::new(cfg).unwrap();
+    probe.remedy(Remedy::smoke_noop()).unwrap();
+    probe.start();
+
+    let hello = match h.next(is_hello).await.body {
+        Some(probe_message::Body::Hello(hello)) => hello,
+        _ => unreachable!(),
+    };
+    let d = &hello.remedies[..];
+    assert_eq!(d.len(), 1);
+    assert_eq!(
+        (
+            d[0].name.as_str(),
+            d[0].level,
+            d[0].reversibility,
+            d[0].domain,
+            d[0].blast_radius
+        ),
+        (
+            "smoke_noop",
+            0,
+            pb::Reversibility::Reversible as i32,
+            pb::Domain::Ops as i32,
+            pb::BlastRadius::Process as i32
+        )
+    );
+    assert!(!d[0].description.is_empty());
+    ready(&probe).await;
+
+    let mut with_params = Step::apply("smoke_noop");
+    with_params.params = serde_json::json!({"x": 1});
+    let r = treat(&mut h, with_params.sign(&key.sk)).await;
+    assert_eq!(r.reject_reason, RejectReason::InvalidParams as i32);
+
+    let r = treat(&mut h, Step::apply("smoke_noop").sign(&key.sk)).await;
+    assert_eq!(r.outcome, Outcome::Applied as i32);
+    let mut back = Step::apply("smoke_noop");
+    back.action = pb::Action::Rollback;
+    back.undo_ref = r.undo_ref.clone();
+    let b = treat(&mut h, back.sign(&key.sk)).await;
+    assert_eq!(b.outcome, Outcome::RolledBack as i32);
+    h.stop().await;
+}

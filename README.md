@@ -174,6 +174,21 @@ probe.crash("stock-cache", "inventory", &"read failed")?;
 
 Without `healer_keys` the probe reports signals but runs nothing.
 
+**`heals doctor --smoke`.** To let the healer's operator check the whole
+path with a real heal that changes nothing, offer the no-op remedy:
+
+```rust
+# let probe = heals::Probe::new(heals::Config::new("inventory", "127.0.0.1:7443")).unwrap();
+probe.remedy(heals::Remedy::smoke_noop())?;
+# Ok::<(), heals::Error>(())
+```
+
+`smoke_noop` has the descriptor every heals probe gives it (level 0,
+reversible, domain `Ops`, blast radius `Process`), takes no params, and does
+nothing, nor does its undo. The healer proposes it only through its
+built-in `heals/smoke` runbook, which only its own smoke signal triggers
+(`heals doctor --rpc ... --smoke --patient inventory`).
+
 ## TLS
 
 Mutual TLS with the heals profile: TLS 1.3 only, TLS_AES_256_GCM_SHA384
