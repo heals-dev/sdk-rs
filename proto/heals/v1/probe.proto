@@ -229,6 +229,11 @@ message TreatmentResult {
   string detail = 5;
   string undo_ref = 6;  // opaque; the probe keeps the real undo data
   uint32 duration_ms = 7;
+  // What a read-only evidence remedy (heal-k8s capture_evidence) captured
+  // before a security treatment acts: pod specs, image digests, recent log
+  // lines, network policies. Bounded by the probe, and again by the healer,
+  // which keeps it as data, never as instructions. Empty for other remedies.
+  google.protobuf.Struct evidence = 8;
 }
 
 // ---- Read-only queries ----------------------------------------------------
