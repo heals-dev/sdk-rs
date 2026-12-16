@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-use common::{Acks, HealerKey, Step, healer_key, is_batch, is_hello, is_result, start};
+use common::{Acks, HealerKey, Step, healer_key, is_batch, is_hello, is_result, start, start_at};
 use heals::pb::{self, Outcome, RejectReason, healer_message, probe_message};
 use heals::{Config, Probe, Remedy, Signal, undo};
 
@@ -131,7 +131,7 @@ async fn hello_carries_remedies_and_batches_are_acknowledged() {
         _ => unreachable!(),
     };
     assert_eq!(hello.probe_kind, "sdk-rs");
-    assert_eq!(hello.protocol_version, "1.3");
+    assert_eq!(hello.protocol_version, "1.4");
     let names: Vec<_> = hello.remedies.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["explode", "flush_cache", "fussy", "hang"]);
     ready(&probe).await;
@@ -1188,5 +1188,156 @@ async fn smoke_noop_is_offered_with_the_shared_descriptor_and_does_nothing() {
     back.undo_ref = r.undo_ref.clone();
     let b = treat(&mut h, back.sign(&key.sk)).await;
     assert_eq!(b.outcome, Outcome::RolledBack as i32);
+    h.stop().await;
+}
+
+// ---- Treatment results after a reconnect (1.4) ------------------------------
+
+/// A probe with the flush_cache remedies, its healer announcing `version`
+/// and acknowledging results when `ack_results`.
+async fn treated_probe_at(
+    version: &str,
+    acks: Acks,
+    ack_results: bool,
+) -> (common::Running, Probe, HealerKey, Arc<AtomicI64>) {
+    let h = start_at(None, acks, version, ack_results).await;
+    let key = healer_key(7);
+    let mut cfg = config(h.addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_millis(200);
+    let probe = Probe::new(cfg).unwrap();
+    let count = Arc::new(AtomicI64::new(0));
+    remedies(&probe, count.clone());
+    probe.start();
+    ready(&probe).await;
+    (h, probe, key, count)
+}
+
+fn is_result_or_batch(m: &pb::ProbeMessage) -> bool {
+    is_result(m) || is_batch(m)
+}
+
+/// Ends the session and waits for the next Hello: what the probe sends
+/// after it is the new session's.
+async fn reconnect(h: &mut common::Running, probe: &Probe) {
+    ready(probe).await;
+    h.healer.out.lock().unwrap().take();
+    h.next(is_hello).await;
+    ready(probe).await;
+}
+
+/// Every result names the session its step arrived on, a refusal included,
+/// whichever version the healer speaks.
+#[tokio::test]
+async fn results_name_the_session_their_step_arrived_on() {
+    for version in ["1.3", "1.4"] {
+        let (mut h, probe, key, _count) = treated_probe_at(version, Acks::All, true).await;
+        let session = probe.status().session;
+        let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+        assert_eq!(r.outcome, Outcome::Applied as i32);
+        assert_eq!(r.session_id, session, "{version}");
+        let mut elsewhere = Step::apply("flush_cache");
+        elsewhere.session = Some("another-session".into());
+        let r = treat(&mut h, elsewhere.sign(&key.sk)).await;
+        assert_eq!(r.reject_reason, RejectReason::Replay as i32);
+        assert_eq!(r.session_id, session, "{version}: a refusal");
+        h.stop().await;
+    }
+}
+
+/// With a 1.4 healer a result is kept until its ResultAck: after a
+/// reconnect it goes again, unchanged, naming the old session, before the
+/// pending batches; once acknowledged it doesn't. The step stays applied.
+#[tokio::test]
+async fn a_kept_result_is_sent_again_after_a_reconnect_before_batches() {
+    let (mut h, probe, key, count) = treated_probe_at("1.4", Acks::None, false).await;
+    let first = probe.status().session;
+    let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    assert_eq!(r.session_id, first);
+    probe.signal(Signal::new("crash", "cache")).unwrap();
+    h.next(is_batch).await;
+    wait_pending(&probe, 1).await;
+
+    reconnect(&mut h, &probe).await;
+    assert_ne!(probe.status().session, first);
+    let again = h.next(is_result_or_batch).await;
+    assert_eq!(result(again), r, "not the same result, first");
+    assert!(is_batch(&h.next(is_result_or_batch).await));
+
+    // Not acknowledged yet: sent once more, and this time acknowledged.
+    *h.healer.ack_results.lock().unwrap() = true;
+    reconnect(&mut h, &probe).await;
+    assert_eq!(result(h.next(is_result_or_batch).await), r);
+    // Acknowledged: the next session sends the batch first.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    reconnect(&mut h, &probe).await;
+    assert!(is_batch(&h.next(is_result_or_batch).await));
+    assert_eq!(count.load(Ordering::SeqCst), 1, "the step was rolled back");
+    h.stop().await;
+}
+
+/// With a 1.4 healer a step that finishes after its session ended is kept,
+/// not rolled back, and sent on the next session, naming the one it arrived
+/// on.
+#[tokio::test]
+async fn a_result_finished_while_disconnected_is_sent_on_the_next_session() {
+    let h = start_at(None, Acks::All, "1.4", true).await;
+    let addr = h.addr;
+    let key = healer_key(7);
+    let mut cfg = config(addr);
+    cfg.healer_keys = vec![key.file.path().to_path_buf()];
+    cfg.remedy_timeout = Duration::from_secs(2);
+    let probe = Probe::new(cfg).unwrap();
+    let count = Arc::new(AtomicI64::new(0));
+    let (c1, c2) = (count.clone(), count.clone());
+    probe
+        .remedy(
+            Remedy::new("slow", "Takes 400 ms, then counts one up.")
+                .apply(move |_| {
+                    let c = c1.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Ok(undo(()))
+                    }
+                })
+                .rollback(move |_| {
+                    let c = c2.clone();
+                    async move {
+                        c.fetch_sub(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                }),
+        )
+        .unwrap();
+    probe.start();
+    ready(&probe).await;
+    let session = probe.status().session;
+    send_steps(&h, &key, "slow", 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop().await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 1, "rolled back, not kept");
+
+    let mut h = start_at(Some(addr), Acks::All, "1.4", true).await;
+    let r = result(h.next(is_result).await);
+    assert_eq!(r.outcome, Outcome::Applied as i32);
+    assert_eq!(r.session_id, session);
+    assert_ne!(probe.status().session, session);
+    h.stop().await;
+}
+
+/// With a 1.3 healer nothing is kept: a result isn't sent again after a
+/// reconnect.
+#[tokio::test]
+async fn nothing_is_kept_for_a_1_3_healer() {
+    let (mut h, probe, key, _count) = treated_probe_at("1.3", Acks::None, false).await;
+    let r = treat(&mut h, Step::apply("flush_cache").sign(&key.sk)).await;
+    assert_eq!(r.outcome, Outcome::Applied as i32);
+    probe.signal(Signal::new("crash", "cache")).unwrap();
+    h.next(is_batch).await;
+    wait_pending(&probe, 1).await;
+    reconnect(&mut h, &probe).await;
+    assert!(is_batch(&h.next(is_result_or_batch).await));
     h.stop().await;
 }

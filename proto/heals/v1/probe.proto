@@ -38,6 +38,7 @@ message HealerMessage {
     Heartbeat heartbeat = 4;
     Refusal refusal = 5;
     BatchAck batch_ack = 6;
+    ResultAck result_ack = 7;
   }
 }
 
@@ -48,7 +49,7 @@ message Hello {
   string patient = 1;
   string probe_kind = 2;        // "beam", "k8s", "sdk-go", "sdk-python", ...
   string probe_version = 3;
-  string protocol_version = 4;  // "1.3"; the healer serves 1.3 and later
+  string protocol_version = 4;  // "1.4"; the healer serves 1.3 and later
   repeated RemedyDescriptor remedies = 5;
   repeated string vitals = 6;
   repeated string queries = 7;  // read-only queries this probe answers
@@ -234,6 +235,19 @@ message TreatmentResult {
   // lines, network policies. Bounded by the probe, and again by the healer,
   // which keeps it as data, never as instructions. Empty for other remedies.
   google.protobuf.Struct evidence = 8;
+  // The session the step arrived on (its TreatmentStep.session_id). A result
+  // sent again after a reconnect keeps it, so the healer can match it to the
+  // treatment's session. Added in protocol 1.4.
+  string session_id = 9;
+}
+
+// The healer has handled a step's result (1.4+, sent only to a probe whose
+// Hello says 1.4 or later): it reached the treatment, or no running
+// treatment wants it. A probe keeps each result until this arrives and sends
+// it again, unchanged, after a reconnect.
+message ResultAck {
+  string treatment_id = 1;
+  uint32 step_index = 2;
 }
 
 // ---- Read-only queries ----------------------------------------------------

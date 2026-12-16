@@ -70,6 +70,10 @@ pub struct FakeHealer {
     pub session: Arc<Mutex<String>>,
     /// How the next Hello is answered.
     pub welcome: Arc<Mutex<WelcomeMode>>,
+    /// The protocol version the Welcome announces ("1.3" by default).
+    pub version: Arc<Mutex<String>>,
+    /// Whether each treatment result is answered with a ResultAck (1.4).
+    pub ack_results: Arc<Mutex<bool>>,
 }
 
 type Out = Pin<Box<dyn Stream<Item = Result<pb::HealerMessage, Status>> + Send>>;
@@ -117,7 +121,7 @@ impl probe_link_server::ProbeLink for FakeHealer {
                             session_id: sid,
                             max_batch_size: 10,
                             heartbeat_seconds: 1,
-                            protocol_version: "1.3".into(),
+                            protocol_version: me.version.lock().unwrap().clone(),
                             ..Default::default()
                         };
                         let _ = tx
@@ -160,6 +164,19 @@ impl probe_link_server::ProbeLink for FakeHealer {
                             }))
                             .await;
                     }
+                    Some(probe_message::Body::TreatmentResult(r))
+                        if *me.ack_results.lock().unwrap() =>
+                    {
+                        let ack = pb::ResultAck {
+                            treatment_id: r.treatment_id,
+                            step_index: r.step_index,
+                        };
+                        let _ = tx
+                            .send(Ok(pb::HealerMessage {
+                                body: Some(healer_message::Body::ResultAck(ack)),
+                            }))
+                            .await;
+                    }
                     Some(probe_message::Body::Signals(b)) if me.acks != Acks::None => {
                         let retry = me.acks == Acks::RetryOnce && {
                             let mut r = me.retried.lock().unwrap();
@@ -197,6 +214,8 @@ impl FakeHealer {
             out: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new("s-1".into())),
             welcome: Arc::new(Mutex::new(WelcomeMode::Normal)),
+            version: Arc::new(Mutex::new("1.3".into())),
+            ack_results: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -238,6 +257,17 @@ impl Running {
 }
 
 pub async fn start(addr: Option<SocketAddr>, acks: Acks) -> Running {
+    start_at(addr, acks, "1.3", false).await
+}
+
+/// [`start`], the Welcome announcing `version`, and each treatment result
+/// answered with a ResultAck when `ack_results`.
+pub async fn start_at(
+    addr: Option<SocketAddr>,
+    acks: Acks,
+    version: &str,
+    ack_results: bool,
+) -> Running {
     let listener =
         tokio::net::TcpListener::bind(addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap()))
             .await
@@ -251,6 +281,8 @@ pub async fn start(addr: Option<SocketAddr>, acks: Acks) -> Running {
         out: Arc::new(Mutex::new(None)),
         session: Arc::new(Mutex::new("s-1".into())),
         welcome: Arc::new(Mutex::new(WelcomeMode::Normal)),
+        version: Arc::new(Mutex::new(version.into())),
+        ack_results: Arc::new(Mutex::new(ack_results)),
     };
     let (stop_tx, stop_rx) = oneshot::channel();
     let svc = probe_link_server::ProbeLinkServer::new(healer.clone());

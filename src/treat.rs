@@ -371,10 +371,12 @@ impl Executor {
         }
     }
 
-    /// A result its session ended before it could be sent. The healer takes
-    /// a result only on the session the step was issued for, so it can't be
-    /// sent on a later one: the healer marks the step `unknown` and freezes
-    /// the patient. The result is logged here with its undo_ref, and an
+    /// A result its session ended before it could be sent, with a healer
+    /// that doesn't acknowledge results (before protocol 1.4; with one that
+    /// does, the link keeps it and sends it on the next session instead).
+    /// Such a healer takes a result only on the session the step was issued
+    /// for, so it can't be sent on a later one: the healer marks the step
+    /// `unknown` and freezes the patient. The result is logged here with its undo_ref, and an
     /// applied step is rolled back at once (with its deadline; the undo is
     /// used up), since the healer can't roll back what it never heard of.
     /// Not with the kill switch on. A step refused before it ran is only

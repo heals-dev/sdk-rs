@@ -17,13 +17,26 @@
 //!
 //! Treatment results go out first: the loop prefers them to anything else,
 //! and one flush sends only the signals buffered when it started, so a flood
-//! of signals can't hold back results, heartbeats or retries. A result whose
-//! session ends before it is sent can't reach the healer on another session
-//! (it takes a result only on the session the step was issued for): the
-//! executor logs it and rolls an applied step back here
-//! ([`Executor::undelivered_all`]). A result that was sent, but that the healer
-//! had not confirmed reading when the session ended (see [`Unconfirmed`]), is
-//! logged as possibly undelivered and not rolled back.
+//! of signals can't hold back results, heartbeats or retries. Every result
+//! names the session its step arrived on (`session_id`, set here, for
+//! refusals too).
+//!
+//! When the healer acknowledges results (protocol 1.4, announced in
+//! Welcome) each result sent, or not sent because its session ended, is kept
+//! until its ResultAck (see [`Kept`]): after a reconnect, right after the
+//! Welcome and before any batch, every kept result is sent again, oldest
+//! first, unchanged (still naming the old session), and one that finishes
+//! once its session is gone is kept and sent on the next. Kept results are
+//! bounded ([`MAX_KEPT_RESULTS`], [`MAX_KEPT_RESULT_AGE`]); past either bound
+//! the oldest is given up and logged. They live in memory.
+//!
+//! Before 1.4 nothing is kept. A result whose session ends before it is sent
+//! can't reach the healer on another session (it takes a result only on the
+//! session the step was issued for): the executor logs it and rolls an
+//! applied step back here ([`Executor::undelivered_all`]). A result that was
+//! sent, but that the healer had not confirmed reading when the session ended
+//! (see [`Unconfirmed`]), is logged as possibly undelivered and not rolled
+//! back.
 //!
 //! Each connection's Hello carries 16 fresh random bytes (`probe_nonce`); a
 //! Welcome whose session id doesn't start with their hex and a "." is not for
@@ -61,7 +74,7 @@ use crate::tls::Tls;
 use crate::treat::Executor;
 
 /// The probe protocol version this link speaks.
-pub const PROTOCOL_VERSION: &str = "1.3";
+pub const PROTOCOL_VERSION: &str = "1.4";
 
 /// How many treatment steps may run at once. A request past it is answered
 /// REJECTED (rate_limited) without starting any work, so a healer can't make
@@ -104,6 +117,14 @@ pub const IDLE_HEARTBEATS: u32 = 3;
 /// flight (so a peer can't hold it open by keeping steps running), and
 /// reconnects at once with a full handshake.
 pub const MAX_SESSION_AGE: Duration = Duration::from_secs(3600);
+
+/// The most treatment results kept for a healer's ResultAck (1.4+). Past it
+/// the oldest is given up.
+pub const MAX_KEPT_RESULTS: usize = 16;
+/// How long a treatment result is kept for its ResultAck (1.4+), from when it
+/// was first kept. An older one is given up, checked as one is kept and
+/// before kept results are sent again.
+pub const MAX_KEPT_RESULT_AGE: Duration = Duration::from_secs(600);
 
 /// The longest heartbeat interval the probe takes from a Welcome. The
 /// interval also sets how long the healer may stay silent
@@ -245,6 +266,9 @@ pub(crate) struct Link {
     /// each session before the limit starts the next one with no new
     /// budget.
     inbound: Mutex<Inbound>,
+    /// Treatment results kept for the healer's ResultAck (1.4+), across
+    /// sessions.
+    kept: Arc<Kept>,
 }
 
 /// Buffered signals, oldest first, as encoded, so memory is bounded by
@@ -384,7 +408,7 @@ impl Pending {
 
 /// The session's treatment results waiting to go out. However the session
 /// ends (an error, or the link task aborted), the results still here are
-/// handed on as undelivered (see [`Leftover`]), and later sends fail at once.
+/// handed on (see [`Leftover`]), and later sends fail at once.
 struct Results {
     rx: mpsc::Receiver<pb::TreatmentResult>,
     /// The result being sent: out of `rx`, not yet in the stream's queue.
@@ -395,12 +419,19 @@ struct Results {
 }
 
 impl Results {
-    fn new(rx: mpsc::Receiver<pb::TreatmentResult>, exec: Arc<Executor>) -> Self {
+    /// `kept` is the store of results kept for a ResultAck, when this
+    /// session's healer sends them (1.4+).
+    fn new(
+        rx: mpsc::Receiver<pb::TreatmentResult>,
+        exec: Arc<Executor>,
+        kept: Option<Arc<Kept>>,
+    ) -> Self {
         Results {
             rx,
             sending: None,
             left: Arc::new(Leftover {
                 exec,
+                kept,
                 held: Mutex::new(Held::default()),
             }),
         }
@@ -431,12 +462,16 @@ impl Drop for Results {
 }
 
 /// The results a lost session left over. The session and each of its steps
-/// still running hold it, and the last to let go hands them all to the
-/// executor as undelivered in one call (rolled back newest first), which the
-/// link does not wait for. So a step that was running when the session
-/// ended is rolled back before the older ones queued behind it, not after.
+/// still running hold it, and the last to let go hands them all on at once.
+/// With a healer that acknowledges results (1.4+) they are kept (see
+/// [`Kept`]) and sent on the next session, a step that finished meanwhile
+/// included. Otherwise they go to the executor as undelivered in one call
+/// (rolled back newest first), which the link does not wait for: so a step
+/// that was running when the session ended is rolled back before the older
+/// ones queued behind it, not after.
 struct Leftover {
     exec: Arc<Executor>,
+    kept: Option<Arc<Kept>>,
     held: Mutex<Held>,
 }
 
@@ -469,6 +504,12 @@ impl Drop for Leftover {
                 left.push(res);
             }
         }
+        if let Some(kept) = &self.kept {
+            if !left.is_empty() {
+                kept.keep_all(left, true);
+            }
+            return;
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -483,8 +524,9 @@ impl Drop for Leftover {
 const MAX_UNCONFIRMED: usize = 64;
 
 /// Treatment results sent on this session that the healer may not have read
-/// yet. The protocol has no acknowledgement for a result, and a send only
-/// puts it in the stream's queue; but the healer reads the stream in order
+/// yet, with a healer that doesn't acknowledge results (before 1.4; with one
+/// that does they are kept instead, see [`Kept`]). A send only puts a result
+/// in the stream's queue; but the healer reads the stream in order
 /// and answers every heartbeat, so its n-th heartbeat answer means it has
 /// read everything sent before the n-th heartbeat. A result is kept with the
 /// number of the next heartbeat, and forgotten once that many answers came.
@@ -543,6 +585,144 @@ impl Drop for Unconfirmed {
     }
 }
 
+/// A treatment result kept for its ResultAck.
+struct KeptResult {
+    result: pb::TreatmentResult,
+    /// When it was first kept.
+    at: tokio::time::Instant,
+    /// Not yet sent on the current session: it was left over by an earlier
+    /// one, and the session loop sends it ([`Link::send_kept`]).
+    due: bool,
+}
+
+/// Treatment results kept until the healer acknowledges them (protocol
+/// 1.4+), across sessions, oldest first, one for each (treatment_id,
+/// step_index): a second result for a pair already kept (a replay refused) is
+/// sent but not kept, so it can't take the first one's place. At most
+/// [`MAX_KEPT_RESULTS`], none older than [`MAX_KEPT_RESULT_AGE`]; past either
+/// bound the oldest is given up and logged. In memory only, like batches.
+struct Kept {
+    patient: String,
+    results: Mutex<VecDeque<KeptResult>>,
+    /// Wakes the session loop when results left over by an earlier session
+    /// are kept, so they go out on this one, not only after a reconnect.
+    fresh: tokio::sync::Notify,
+}
+
+impl Kept {
+    fn new(patient: &str) -> Self {
+        Kept {
+            patient: patient.to_string(),
+            results: Mutex::new(VecDeque::new()),
+            fresh: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<KeptResult>> {
+        self.results.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Keeps `results` (see [`Kept`]); `due` when they are still to be sent
+    /// on the current session, which is then woken.
+    fn keep_all(&self, results: Vec<pb::TreatmentResult>, due: bool) {
+        self.keep_at(results, due, tokio::time::Instant::now());
+        if due {
+            self.fresh.notify_one();
+        }
+    }
+
+    fn keep(&self, result: pb::TreatmentResult) {
+        self.keep_all(vec![result], false);
+    }
+
+    fn keep_at(&self, results: Vec<pb::TreatmentResult>, due: bool, now: tokio::time::Instant) {
+        let gone = {
+            let mut kept = self.lock();
+            for result in results {
+                let same = |k: &KeptResult| {
+                    k.result.treatment_id == result.treatment_id
+                        && k.result.step_index == result.step_index
+                };
+                if !kept.iter().any(same) {
+                    kept.push_back(KeptResult {
+                        result,
+                        at: now,
+                        due,
+                    });
+                }
+            }
+            bound(&mut kept, now)
+        };
+        self.gave_up(gone);
+    }
+
+    /// Forgets the result a ResultAck names: whether one was kept.
+    fn ack(&self, treatment_id: &str, step_index: u32) -> bool {
+        let mut kept = self.lock();
+        let before = kept.len();
+        kept.retain(|k| {
+            !(k.result.treatment_id == treatment_id && k.result.step_index == step_index)
+        });
+        kept.len() < before
+    }
+
+    /// The kept results to send now, oldest first: every one (after a
+    /// reconnect) or those still due on this session. The bounds are applied
+    /// first, and none is due afterwards.
+    fn to_send(&self, all: bool, now: tokio::time::Instant) -> Vec<pb::TreatmentResult> {
+        let (send, gone) = {
+            let mut kept = self.lock();
+            let gone = bound(&mut kept, now);
+            let send = kept
+                .iter_mut()
+                .filter(|k| all || k.due)
+                .map(|k| {
+                    k.due = false;
+                    k.result.clone()
+                })
+                .collect();
+            (send, gone)
+        };
+        self.gave_up(gone);
+        send
+    }
+
+    /// Gives up every kept result: a healer that doesn't acknowledge them
+    /// (before 1.4) doesn't take one sent on a later session either.
+    fn give_up_all(&self) {
+        let gone: Vec<_> = self.lock().drain(..).map(|k| k.result).collect();
+        self.gave_up(gone);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Logs results given up. Never called with a lock held: the
+    /// application's log subscriber may report signals.
+    fn gave_up(&self, gone: Vec<pb::TreatmentResult>) {
+        for r in gone {
+            let outcome = pb::Outcome::try_from(r.outcome).unwrap_or(pb::Outcome::Unspecified);
+            tracing::warn!(treatment = %crate::logged(&r.treatment_id), step = r.step_index, ?outcome, undo_ref = %r.undo_ref,
+                patient = %self.patient, "heals: treatment result given up: the healer never acknowledged it");
+        }
+    }
+}
+
+/// Applies [`Kept`]'s bounds at `now`: drops the oldest results past
+/// [`MAX_KEPT_RESULT_AGE`] or [`MAX_KEPT_RESULTS`], and returns them.
+fn bound(kept: &mut VecDeque<KeptResult>, now: tokio::time::Instant) -> Vec<pb::TreatmentResult> {
+    let mut gone = Vec::new();
+    while let Some(front) = kept.front() {
+        if kept.len() <= MAX_KEPT_RESULTS && now.duration_since(front.at) <= MAX_KEPT_RESULT_AGE {
+            break;
+        }
+        gone.extend(kept.pop_front().map(|k| k.result));
+    }
+    gone
+}
+
 /// The sockets of one session's channel, kept so the session can drop its
 /// connection when it ends ([`Cut`]). Without that the HTTP/2 connection
 /// task closes it gracefully, flushing its GOAWAY with no deadline, so a
@@ -595,6 +775,7 @@ fn msg(body: probe_message::Body) -> pb::ProbeMessage {
 impl Link {
     pub(crate) fn new(cfg: LinkConfig, exec: Arc<Executor>) -> Self {
         Link {
+            kept: Arc::new(Kept::new(&cfg.patient)),
             cfg,
             exec,
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_TREATMENTS)),
@@ -845,6 +1026,8 @@ impl Link {
         // Treatments are admitted only for this session (protocol 1.3).
         let session = welcome.session_id.clone();
         self.lock().acks = acknowledges(&welcome.protocol_version);
+        // Results are kept for an ack only for a healer that sends them.
+        let keeps = acknowledges_results(&welcome.protocol_version);
         // The age plus the grace bounds everything from here, a resend or a
         // flush that the peer drags out send by send included: the loop's
         // own checks run only between them.
@@ -853,7 +1036,7 @@ impl Link {
                 .cfg
                 .max_session_age
                 .saturating_add(self.cfg.session_grace);
-        let served = self.serve(&tx, &mut inbound, &welcome, &session);
+        let served = self.serve(&tx, &mut inbound, &welcome, &session, keeps);
         match tokio::time::timeout_at(deadline, served).await {
             Ok(down) => down,
             Err(_) => {
@@ -863,14 +1046,22 @@ impl Link {
         }
     }
 
-    /// The session from its Welcome on, until it ends.
+    /// The session from its Welcome on, until it ends. `keeps` when the
+    /// healer acknowledges results (1.4+): the kept ones go first, before any
+    /// batch; with an older healer they are given up.
     async fn serve(
         self: &Arc<Self>,
         tx: &Tx,
         inbound: &mut tonic::Streaming<pb::HealerMessage>,
         welcome: &pb::Welcome,
         session: &str,
+        keeps: bool,
     ) -> Down {
+        if !keeps {
+            self.kept.give_up_all();
+        } else if let Err(e) = self.send_kept(tx, true).await {
+            return Down::Lost(e);
+        }
         if let Err(e) = self.resend_pending(tx).await {
             return Down::Lost(e);
         }
@@ -897,7 +1088,8 @@ impl Link {
         tokio::pin!(silence);
         // Results go out through this loop: one writer for the stream.
         let (results_tx, rx) = mpsc::channel::<pb::TreatmentResult>(8);
-        let mut results = Results::new(rx, self.exec.clone());
+        let kept = keeps.then(|| self.kept.clone());
+        let mut results = Results::new(rx, self.exec.clone(), kept.clone());
         let mut unconfirmed = Unconfirmed::new(&self.cfg.patient);
         // The session's age, less up to a tenth (see MAX_SESSION_AGE).
         let age = self.cfg.max_session_age;
@@ -926,7 +1118,13 @@ impl Link {
             tokio::select! {
                 biased;
                 Some(res) = results.rx.recv() => {
-                    if let Err(e) = send_result(tx, &mut results, res, &mut unconfirmed).await {
+                    if let Err(e) = send_result(tx, &mut results, res, &mut unconfirmed, kept.as_deref()).await {
+                        return Down::Lost(e);
+                    }
+                }
+                // Results an earlier session left over, kept meanwhile.
+                () = self.kept.fresh.notified(), if keeps => {
+                    if let Err(e) = self.send_kept(tx, false).await {
                         return Down::Lost(e);
                     }
                 }
@@ -942,6 +1140,13 @@ impl Link {
                             due.extend(self.retries());
                         }
                     }
+                    // An ack for a kept result answers a send of it, and is
+                    // not counted as the healer's message; any other is.
+                    Ok(Some(pb::HealerMessage { body: Some(healer_message::Body::ResultAck(a)) })) => {
+                        if !self.kept.ack(&a.treatment_id, a.step_index) && !self.inbound_counted() {
+                            return Down::Flooded;
+                        }
+                    }
                     Ok(Some(_)) if !self.inbound_counted() => return Down::Flooded,
                     Ok(Some(pb::HealerMessage { body: Some(body) })) => match body {
                         healer_message::Body::Heartbeat(_) => unconfirmed.answered(),
@@ -952,7 +1157,13 @@ impl Link {
                                 if n == 1 || n.is_multiple_of(100) {
                                     tracing::warn!(patient = %self.cfg.patient, max = MAX_TREATMENTS, refused = n, "heals: treatment refused: too many in flight");
                                 }
-                                let busy = crate::treat::rejected(&env, None, crate::admission::Reason::RateLimited);
+                                let busy = pb::TreatmentResult {
+                                    session_id: session.to_string(),
+                                    ..crate::treat::rejected(&env, None, crate::admission::Reason::RateLimited)
+                                };
+                                if let Some(kept) = &kept {
+                                    kept.keep(busy.clone());
+                                }
                                 if let Err(e) = send(tx, msg(probe_message::Body::TreatmentResult(busy))).await {
                                     return Down::Lost(e);
                                 }
@@ -967,6 +1178,8 @@ impl Link {
                             // go out are bounded too.
                             tokio::spawn(async move {
                                 let res = exec.handle(&patient, &session, &env, || !rtx.is_closed()).await;
+                                // The session the step arrived on (1.4).
+                                let res = pb::TreatmentResult { session_id: session, ..res };
                                 left.deliver(&rtx, res).await;
                                 drop(permit);
                             });
@@ -986,6 +1199,11 @@ impl Link {
                     }
                     unconfirmed.beat();
                     due.extend(self.retries());
+                    // Left-over results not sent yet, should a wake-up have
+                    // been missed.
+                    if keeps && let Err(e) = self.send_kept(tx, false).await {
+                        return Down::Lost(e);
+                    }
                 }
                 _ = flush.tick() => {
                     let mut budget = self.lock().buf.len();
@@ -1016,6 +1234,17 @@ impl Link {
                 }
             }
         }
+    }
+
+    /// Sends kept results, oldest first, unchanged: every one (`all`, right
+    /// after a Welcome) or those left over since (see [`Kept::to_send`]).
+    /// One acknowledged meanwhile is still sent; the healer acknowledges it
+    /// again.
+    async fn send_kept(&self, tx: &Tx, all: bool) -> Result<(), String> {
+        for res in self.kept.to_send(all, tokio::time::Instant::now()) {
+            send(tx, msg(probe_message::Body::TreatmentResult(res))).await?;
+        }
+        Ok(())
     }
 
     /// Counts one message from the healer: false once there are too many
@@ -1311,22 +1540,30 @@ fn charge(st: &mut State, id: u64, gone: &mut Vec<Gone>) -> bool {
 /// [`SEND_TIMEOUT`] is an error, so a stalled stream ends the session.
 /// Sends a treatment result taken from `results`. While it is being sent
 /// it is held in `results.sending`, so a session cut off meanwhile (its
-/// deadline, or the link task aborted) hands it on as undelivered with the
-/// rest; one that can't be sent loses the session's results.
+/// deadline, or the link task aborted) hands it on with the rest; one that
+/// can't be sent loses the session's results. With a healer that
+/// acknowledges results it is kept in `kept` first, until its ack;
+/// otherwise, once sent, it waits in `unconfirmed`.
 async fn send_result(
     tx: &Tx,
     results: &mut Results,
     res: pb::TreatmentResult,
     unconfirmed: &mut Unconfirmed,
+    kept: Option<&Kept>,
 ) -> Result<(), String> {
     let m = msg(probe_message::Body::TreatmentResult(res.clone()));
+    if let Some(kept) = kept {
+        kept.keep(res.clone());
+    }
     results.sending = Some(res);
     // Not in the stream's queue: it never reached the healer.
     if let Err(e) = send(tx, m).await {
         results.lose();
         return Err(e);
     }
-    if let Some(res) = results.sending.take() {
+    if let Some(res) = results.sending.take()
+        && kept.is_none()
+    {
         unconfirmed.sent(res);
     }
     Ok(())
@@ -1398,6 +1635,18 @@ fn take(st: &mut State, max_batch: usize) -> Vec<pb::Signal> {
 fn acknowledges(version: &str) -> bool {
     let major = PROTOCOL_VERSION.split('.').next().unwrap_or("1");
     !version.is_empty() && version.starts_with(&format!("{major}."))
+}
+
+/// A healer that announces 1.4 or later (same major) in Welcome acknowledges
+/// treatment results (ResultAck), and takes one sent again on a later
+/// session.
+fn acknowledges_results(version: &str) -> bool {
+    let number = |s: Option<&str>| s.and_then(|n| n.trim().parse::<u32>().ok());
+    let mut parts = version.split('.');
+    match (number(parts.next()), number(parts.next())) {
+        (Some(major), Some(minor)) => acknowledges(version) && (major, minor) >= (1, 4),
+        _ => false,
+    }
 }
 
 /// The host part of "host:port" (IPv6 in brackets).
@@ -1695,7 +1944,7 @@ mod tests {
     async fn a_lost_session_closes_its_results_first() {
         let l = link(10);
         let (rtx, rx) = mpsc::channel(8);
-        let mut results = Results::new(rx, l.exec.clone());
+        let mut results = Results::new(rx, l.exec.clone(), None);
         rtx.send(pb::TreatmentResult::default()).await.unwrap();
         assert!(!rtx.is_closed());
         results.sending = Some(pb::TreatmentResult::default());
@@ -1718,7 +1967,7 @@ mod tests {
         let a = crate::treat::tests::set(&exec, 1).await;
         let b = crate::treat::tests::set(&exec, 2).await;
         let (rtx, rx) = mpsc::channel(8);
-        let mut results = Results::new(rx, exec.clone());
+        let mut results = Results::new(rx, exec.clone(), None);
         // A's result is queued; B is still running, and holds the executor.
         rtx.send(a).await.unwrap();
         let running = results.left.clone();
@@ -1747,7 +1996,7 @@ mod tests {
         let exec = Arc::new(exec);
         let a = crate::treat::tests::set(&exec, 1).await;
         let (rtx, rx) = mpsc::channel(8);
-        let mut results = Results::new(rx, exec.clone());
+        let mut results = Results::new(rx, exec.clone(), None);
         let running = results.left.clone();
         let permit = rtx.reserve().await.unwrap();
         results.lose();
@@ -1768,12 +2017,12 @@ mod tests {
         let exec = Arc::new(exec);
         let a = crate::treat::tests::set(&exec, 1).await;
         let (_rtx, rx) = mpsc::channel(8);
-        let mut results = Results::new(rx, exec.clone());
+        let mut results = Results::new(rx, exec.clone(), None);
         let mut unconfirmed = Unconfirmed::new("p");
         // A stalled stream: the send waits for room.
         let (tx, _stream) = mpsc::channel(1);
         tx.send(pb::ProbeMessage::default()).await.unwrap();
-        let sending = send_result(&tx, &mut results, a, &mut unconfirmed);
+        let sending = send_result(&tx, &mut results, a, &mut unconfirmed, None);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), sending)
                 .await
@@ -2129,11 +2378,126 @@ mod tests {
         assert_eq!(ids, vec![1]);
     }
 
+    fn result(treatment: &str, step: u32) -> pb::TreatmentResult {
+        pb::TreatmentResult {
+            treatment_id: treatment.into(),
+            step_index: step,
+            outcome: pb::Outcome::Applied as i32,
+            session_id: "old".into(),
+            ..Default::default()
+        }
+    }
+
+    fn ids(results: &[pb::TreatmentResult]) -> Vec<u32> {
+        results.iter().map(|r| r.step_index).collect()
+    }
+
+    /// At most MAX_KEPT_RESULTS are kept: past it the oldest is given up.
+    #[test]
+    fn kept_results_are_bounded_in_number() {
+        let kept = Kept::new("p");
+        let now = tokio::time::Instant::now();
+        let all: Vec<_> = (0..MAX_KEPT_RESULTS as u32 + 3)
+            .map(|i| result("t", i))
+            .collect();
+        kept.keep_at(all, false, now);
+        assert_eq!(kept.len(), MAX_KEPT_RESULTS);
+        let sent = kept.to_send(true, now);
+        assert_eq!(
+            ids(&sent),
+            (3..MAX_KEPT_RESULTS as u32 + 3).collect::<Vec<_>>()
+        );
+    }
+
+    /// None is kept past MAX_KEPT_RESULT_AGE from when it was first kept:
+    /// checked as one is kept and before they are sent again.
+    #[test]
+    fn kept_results_are_bounded_in_age() {
+        let kept = Kept::new("p");
+        let start = tokio::time::Instant::now();
+        kept.keep_at(vec![result("t", 0)], false, start);
+        kept.keep_at(
+            vec![result("t", 1)],
+            false,
+            start + Duration::from_secs(300),
+        );
+        // A resend doesn't make a result younger.
+        assert_eq!(
+            ids(&kept.to_send(true, start + Duration::from_secs(400))),
+            [0, 1]
+        );
+        assert_eq!(
+            ids(&kept.to_send(true, start + MAX_KEPT_RESULT_AGE + Duration::from_secs(1))),
+            [1]
+        );
+        kept.keep_at(
+            vec![result("t", 2)],
+            false,
+            start + Duration::from_secs(300) + MAX_KEPT_RESULT_AGE + Duration::from_secs(1),
+        );
+        assert_eq!(kept.len(), 1, "an old one outlived a new one kept");
+    }
+
+    /// A result is kept until its ack; a second result for the same step (a
+    /// replay refused) doesn't take its place; only results left over since
+    /// are due on the current session.
+    #[test]
+    fn kept_results_wait_for_their_ack() {
+        let kept = Kept::new("p");
+        let now = tokio::time::Instant::now();
+        kept.keep_at(vec![result("t", 0)], false, now);
+        let refused = pb::TreatmentResult {
+            outcome: pb::Outcome::Rejected as i32,
+            ..result("t", 0)
+        };
+        kept.keep_at(vec![refused], false, now);
+        let sent = kept.to_send(true, now);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].outcome, pb::Outcome::Applied as i32);
+        assert!(kept.to_send(false, now).is_empty(), "nothing is due");
+        kept.keep_at(vec![result("t", 1)], true, now);
+        assert_eq!(ids(&kept.to_send(false, now)), [1]);
+        assert!(
+            kept.to_send(false, now).is_empty(),
+            "sent once is no longer due"
+        );
+        assert!(!kept.ack("t", 2) && !kept.ack("u", 0));
+        assert!(kept.ack("t", 0));
+        assert_eq!(ids(&kept.to_send(true, now)), [1]);
+        kept.give_up_all();
+        assert_eq!(kept.len(), 0);
+    }
+
+    /// With a healer that acknowledges results, a lost session's results
+    /// are kept for the next one, due, not handed to the executor (which
+    /// would roll an applied step back).
+    #[tokio::test]
+    async fn a_lost_session_keeps_its_results_for_a_1_4_healer() {
+        let (restored, mut rolled) = mpsc::unbounded_channel();
+        let (exec, state) = crate::treat::tests::setter(restored);
+        let exec = Arc::new(exec);
+        let a = crate::treat::tests::set(&exec, 1).await;
+        let kept = Arc::new(Kept::new("p"));
+        let (rtx, rx) = mpsc::channel(8);
+        let results = Results::new(rx, exec.clone(), Some(kept.clone()));
+        rtx.send(a.clone()).await.unwrap();
+        drop(results);
+        tokio::task::yield_now().await;
+        assert!(rolled.try_recv().is_err(), "rolled back, not kept");
+        assert_eq!(state.load(Ordering::SeqCst), 1);
+        let due = kept.to_send(false, tokio::time::Instant::now());
+        assert_eq!(due, vec![a]);
+    }
+
     #[test]
     fn helpers() {
         assert!(
             acknowledges("1.2") && acknowledges("1.9") && !acknowledges("") && !acknowledges("2.0")
         );
+        assert!(acknowledges_results("1.4") && acknowledges_results("1.10"));
+        for v in ["", "1.3", "1.2", "2.0", "2.5", "1", "1.x", "x.4"] {
+            assert!(!acknowledges_results(v), "{v}");
+        }
         assert_eq!(host_of("healer.internal:7443"), "healer.internal");
         assert_eq!(host_of("[::1]:7443"), "::1");
         assert_eq!(host_of("noport"), "noport");
