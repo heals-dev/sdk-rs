@@ -253,7 +253,7 @@ The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
 there copies the definition and the vectors into each SDK repository.
 `tools/ci.sh` runs the same checks as CI.
 
-Status: first version, protocol 1.3 (the healer serves 1.3 and later). Not published yet.
+Status: first version, protocol 1.4 (the healer serves 1.3 and later). Not published yet.
 
 ## Known limits
 
